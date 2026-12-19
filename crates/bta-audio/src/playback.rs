@@ -44,12 +44,6 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
         listener: Listener::default(),
         stereo: stream.config().channel_count() == 2,
     };
-    // Rodio's mixer returns None when every voice ends. Keep a silent source so
-    // the output callback keeps polling and later sounds still start.
-    output.mixer.add(rodio::source::Zero::new(
-        if output.stereo { 2 } else { 1 },
-        hrtf::RATE,
-    ));
 
     let mut voices = Voices::default();
     let mut cache = HashMap::new();
@@ -836,10 +830,7 @@ mod tests {
         assert_eq!((sound.gain, sound.priority), (0.5, false));
     }
 
-    fn pull_mixer(
-        out: &mut rodio::mixer::MixerSource,
-        samples: usize,
-    ) -> (f32, Duration) {
+    fn pull_mixer(out: &mut rodio::mixer::MixerSource, samples: usize) -> (f32, Duration) {
         let started = std::time::Instant::now();
         let mut peak = 0.0_f32;
         let mut slowest = Duration::ZERO;
@@ -908,12 +899,12 @@ mod tests {
                 during_time < Duration::from_millis(250),
                 "concurrent mix stalled ({src_rate} Hz @ {pitch}, stereo={stereo}): {during_time:?}"
             );
-            assert!(during_peak > 0.05, "concurrent tone went silent");
+            assert!(during_peak > 0.25, "concurrent tone went silent");
             assert!(
                 after_time < Duration::from_millis(250),
                 "subsequent mix stalled ({src_rate} Hz @ {pitch}, stereo={stereo}): {after_time:?}"
             );
-            assert!(after_peak > 0.05, "subsequent tone went silent");
+            assert!(after_peak > 0.6, "subsequent tone went silent");
         }
     }
 
@@ -956,20 +947,6 @@ mod tests {
             "empty scrape.ogg must play nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
-
-        let sound = ResolvedSound {
-            file: "tile/scrape.ogg",
-            gain: 1.0,
-            pitch: 0.5,
-            priority: false,
-            attenuation_distance: 16.0,
-            position: Some(PositionalGain {
-                position: [0.0, 0.0, 1.0],
-                gain: 1.0,
-                range: 16.0,
-            }),
-            credit: None,
-        };
 
         let (tx, rx) = std::sync::mpsc::channel();
         let sounds = assets.sounds.clone();
@@ -1019,7 +996,7 @@ mod tests {
             "concurrent mix stalled: {during_time:?}"
         );
         assert!(
-            during_peak > 0.05,
+            during_peak > 0.25,
             "concurrent tone went silent while tile.scrape played"
         );
         assert!(
@@ -1027,10 +1004,9 @@ mod tests {
             "subsequent mix stalled: {after_time:?}"
         );
         assert!(
-            after_peak > 0.05,
+            after_peak > 0.6,
             "subsequent sound went silent after tile.scrape"
         );
-        let _ = sound;
     }
 
     #[test]

@@ -181,7 +181,8 @@ impl SoundIndex {
             return None;
         }
         self.roots.iter().map(|r| r.join(rel)).find(|p| {
-            p.is_file() && p.metadata().is_ok_and(|meta| meta.len() > 0)
+            p.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
         })
     }
 }
