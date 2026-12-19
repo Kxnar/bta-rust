@@ -1277,7 +1277,10 @@ fn mining_swing_matches_java_hold_cadence() {
         DVec3::new(3.5, 8., 4.4),
         DVec3::ZERO,
     );
-    assert!(actor_front.target().is_some(), "stone remains behind the cow");
+    assert!(
+        actor_front.target().is_some(),
+        "stone remains behind the cow"
+    );
     assert!(
         actor_front
             .hovered_entity(actor_front.target(), 1.)
