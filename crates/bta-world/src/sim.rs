@@ -1185,7 +1185,10 @@ impl Sim {
             let auto_hit = input
                 .attack_click
                 .is_none_or(|click| click == AttackClick::Any);
-            if creative_click && self.player.held_object.is_none() && (hit.is_some() || auto_hit) {
+            if creative_click
+                && self.player.held_object.is_none()
+                && ((hit.is_some() && actor.is_none()) || auto_hit)
+            {
                 self.swing_item(true);
             }
             if let Some((id, kind)) = actor {

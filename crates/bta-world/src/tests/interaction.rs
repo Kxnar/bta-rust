@@ -1236,4 +1236,87 @@ fn mining_swing_matches_java_hold_cadence() {
         held_progress.push(held_only.player.swing_progress);
     }
     assert_eq!(held_progress, expected);
+
+    // After the opening click, Inactive hold uses continueDestroyBlock's
+    // unforced swingItem(false), which waits out the 5-tick cooldown.
+    let mut unforced = Sim::new(flat()).unwrap();
+    unforced.player.position = DVec3::new(3.5, 7., 3.5);
+    unforced.world.set_block(p(3, 8, 5), STONE, 0);
+    unforced.inventory.slots[0] = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
+    let mut unforced_progress = Vec::new();
+    for tick in 0..12 {
+        unforced
+            .step(InputFrame {
+                attack_held: true,
+                attack_click: Some(if tick == 0 {
+                    AttackClick::Any
+                } else {
+                    AttackClick::Inactive
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        unforced_progress.push(unforced.player.swing_progress);
+    }
+    assert!(
+        unforced.mining.is_some(),
+        "wood pickaxe should still be mining stone"
+    );
+    let unforced_expected: Vec<f32> = (0..12).map(|tick| (tick % 5) as f32 / 8.).collect();
+    assert_eq!(unforced_progress, unforced_expected);
+
+    // Auto Hit off repeats as Tile. A nearer actor is the mouse-over, so the
+    // block behind it must not force another clickMouse swing.
+    let mut actor_front = Sim::new(flat()).unwrap();
+    actor_front.player.position = DVec3::new(3.5, 7., 3.5);
+    actor_front.world.set_block(p(3, 7, 4), STONE, 0);
+    actor_front.world.set_block(p(3, 8, 5), STONE, 0);
+    actor_front.inventory.slots[0] = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
+    actor_front.entities.spawn_extended(
+        crate::entities::WorldEntityKind::Mob(crate::entities::MobSpecies::Cow),
+        DVec3::new(3.5, 8., 4.4),
+        DVec3::ZERO,
+    );
+    assert!(actor_front.target().is_some(), "stone remains behind the cow");
+    assert!(
+        actor_front
+            .hovered_entity(actor_front.target(), 1.)
+            .is_some(),
+        "cow should be nearer than the stone"
+    );
+    let mut actor_progress = Vec::new();
+    for tick in 0..12 {
+        actor_front
+            .step(InputFrame {
+                attack_held: true,
+                attack_click: Some(if tick == 0 {
+                    AttackClick::Any
+                } else if tick % 4 == 0 {
+                    AttackClick::Tile
+                } else {
+                    AttackClick::Inactive
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        actor_progress.push(actor_front.player.swing_progress);
+        assert!(
+            actor_front
+                .hovered_entity(actor_front.target(), 1.)
+                .is_some(),
+            "cow stays in front of the stone"
+        );
+    }
+    assert!(actor_front.mining.is_none());
+    assert_eq!(actor_front.world.block(p(3, 8, 5)), STONE);
+    let actor_expected: Vec<f32> = (0..12)
+        .map(|tick| {
+            if tick == 0 || tick >= 8 {
+                0.
+            } else {
+                tick as f32 / 8.
+            }
+        })
+        .collect();
+    assert_eq!(actor_progress, actor_expected);
 }
