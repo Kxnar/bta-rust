@@ -362,6 +362,7 @@ fn player_combat_food_equipment_and_modes() {
             (s.player.swing_progress, s.player.equip_progress),
             (0., 0.4)
         );
+        // One click starts `Player.swingItem`; `updateAI` then walks 0..7/8.
         for i in 1..=8 {
             s.step(Default::default()).unwrap();
             assert_eq!(s.player.swing_progress, (i % 8) as f32 / 8.);

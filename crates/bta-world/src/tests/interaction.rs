@@ -1191,3 +1191,49 @@ fn tool_materials_have_distinct_damage_wear_and_fuel() {
         }
     }
 }
+
+#[test]
+fn mining_swing_matches_java_hold_cadence() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.world.set_block(p(3, 8, 5), STONE, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
+    let mut progress = Vec::new();
+    for tick in 0..12 {
+        sim.step(InputFrame {
+            attack_held: true,
+            attack_click: Some(if tick % 4 == 0 {
+                AttackClick::Any
+            } else {
+                AttackClick::Inactive
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        progress.push(sim.player.swing_progress);
+    }
+    assert!(
+        sim.mining.is_some(),
+        "wood pickaxe should still be mining stone"
+    );
+    // Live 8.0.1 hold: clickMouse force-swings every 4 ticks, so progress
+    // runs 0, 1/8, 2/8, 3/8 and restarts instead of completing an 8-tick loop.
+    let expected: Vec<f32> = (0..12).map(|tick| (tick % 4) as f32 / 8.).collect();
+    assert_eq!(progress, expected);
+
+    let mut held_only = Sim::new(flat()).unwrap();
+    held_only.player.position = DVec3::new(3.5, 7., 3.5);
+    held_only.world.set_block(p(3, 8, 5), STONE, 0);
+    held_only.inventory.slots[0] = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
+    let mut held_progress = Vec::new();
+    for _ in 0..12 {
+        held_only
+            .step(InputFrame {
+                attack_held: true,
+                ..Default::default()
+            })
+            .unwrap();
+        held_progress.push(held_only.player.swing_progress);
+    }
+    assert_eq!(held_progress, expected);
+}

@@ -404,8 +404,18 @@ impl Player {
             Gamemode::Survival
         };
     }
+    /// `Player.swingItem`: restart the swing at progress index `-1`.
     pub(crate) fn swing_arm(&mut self) {
         self.swing_tick = 8;
+    }
+    /// `Player.updateAI`: advance `swingProgressInt` and write `swingProgress`.
+    pub(crate) fn advance_swing(&mut self) {
+        self.swing_progress = if self.swing_tick > 0 {
+            self.swing_tick -= 1;
+            (7 - self.swing_tick) as f32 / 8.
+        } else {
+            0.
+        };
     }
     pub fn new(position: DVec3) -> Self {
         Self {
@@ -948,6 +958,7 @@ impl Player {
         weather: crate::Weather,
     ) {
         self.tick_body(w, input, weather, Travel::Normal, self.dwarf);
+        self.advance_swing();
     }
 
     pub(crate) fn tick_body(
@@ -980,19 +991,6 @@ impl Player {
             return;
         }
         self.tick_count = self.tick_count.wrapping_add(1);
-        if input.attack_held
-            && !input.attack_suppressed
-            && self.held_object.is_none()
-            && self.swing_tick == 0
-        {
-            self.swing_tick = 8;
-        }
-        self.swing_progress = if self.swing_tick > 0 {
-            self.swing_tick -= 1;
-            (7 - self.swing_tick) as f32 / 8.
-        } else {
-            0.
-        };
         self.age = self.age.wrapping_add(1);
         // PlayerLocal decides sprinting before Player.onLivingUpdate updates sneaking.
         if moving {
