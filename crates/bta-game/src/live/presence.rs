@@ -1,7 +1,11 @@
 //! The opt-in activity shown by BTA's RichPresenceHandlerThread.
 use bta_world::{BlockPos, Sim, Weather};
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const CLIENT_ID: &str = "896803609696677898";
@@ -25,7 +29,33 @@ enum Scene<'a> {
 #[derive(Default)]
 pub(super) struct Presence {
     next: Option<Instant>,
-    worker: Option<SyncSender<activity::Activity<'static>>>,
+    worker: Option<Worker>,
+    finished: Option<Receiver<()>>,
+    start: Option<i64>,
+}
+
+struct Worker {
+    tx: SyncSender<activity::Activity<'static>>,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    attempts: Receiver<bool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        // Closing the sender alone races process exit. Never join indefinitely
+        // on a peer that stopped answering the blocking IPC client.
+        self.worker = None;
+        if let Some(done) = self.finished.take() {
+            let _ = done.recv_timeout(Duration::from_millis(250));
+        }
+    }
 }
 
 impl Presence {
@@ -52,19 +82,42 @@ impl Presence {
         if self.next.is_some_and(|t| t > now) {
             return;
         }
+        // A previous worker must finish clearing before a new one publishes.
+        if self.worker.is_none()
+            && self
+                .finished
+                .as_ref()
+                .is_some_and(|done| matches!(done.try_recv(), Err(TryRecvError::Empty)))
+        {
+            return;
+        }
         let scene = build_scene();
         self.next = Some(now + UPDATE_INTERVAL);
         if self.worker.is_none() {
             let (tx, rx) = sync_channel::<activity::Activity<'static>>(1);
+            let (done, finished) = sync_channel(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&cancelled);
+            let timestamp = *self
+                .start
+                .get_or_insert_with(|| chrono::Utc::now().timestamp());
+            #[cfg(test)]
+            let (attempt, attempts) = std::sync::mpsc::channel();
             let worker = std::thread::Builder::new()
                 .name("bta-presence".into())
                 .spawn(move || {
                     let mut client = DiscordIpcClient::new(CLIENT_ID);
                     let mut connected = false;
-                    let timestamp = chrono::Utc::now().timestamp();
+
                     for activity in rx {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         if !connected {
                             connected = client.connect().is_ok();
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
                         }
                         if connected
                             && client
@@ -78,18 +131,27 @@ impl Presence {
                             let _ = client.close();
                             connected = false;
                         }
+                        #[cfg(test)]
+                        let _ = attempt.send(connected);
                     }
                     if connected {
                         let _ = client.clear_activity();
                         let _ = client.close();
                     }
+                    let _ = done.send(());
                 });
             if worker.is_ok() {
-                self.worker = Some(tx);
+                self.finished = Some(finished);
+                self.worker = Some(Worker {
+                    tx,
+                    cancelled,
+                    #[cfg(test)]
+                    attempts,
+                });
             }
         }
-        if let Some(tx) = &self.worker {
-            let _ = tx.try_send(activity_for(scene));
+        if let Some(worker) = &self.worker {
+            let _ = worker.tx.try_send(activity_for(scene));
         }
     }
 }
@@ -398,6 +460,28 @@ mod tests {
             cmd.env(key, &dir);
         }
         let output = cmd.output().unwrap();
+        // Keep the observer alive outside the exiting producer. Release the
+        // child only once its activity is on the wire.
+        let observer = MockDiscord::start(dir.clone(), Duration::ZERO);
+        let mut child = cmd
+            .env(IPC_CHILD, "quit")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        observer.wait_activity(0, Duration::from_secs(2));
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert!(child.wait().unwrap().success());
+        observer.wait_closed(Duration::from_secs(2));
+        let packets = observer.events.lock().unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[1]["payload"]["cmd"], "SET_ACTIVITY");
+        assert_eq!(
+            packets[1].pointer("/payload/args/activity"),
+            Some(&Value::Null)
+        );
+        assert_eq!(packets[2]["op"], 2);
+        drop(packets);
+        drop(observer);
         let _ = std::fs::remove_dir_all(&dir);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -418,6 +502,12 @@ mod tests {
             assert_eq!(std::env::var_os(key).as_deref(), Some(dir.as_os_str()));
         }
         assert!(std::env::var_os("SNAP").is_none());
+        if std::env::var(IPC_CHILD).unwrap() == "quit" {
+            let mut presence = Presence::default();
+            presence.publish(true, Instant::now(), forest());
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            return;
+        }
         assert!(
             !dir.join("discord-ipc-0").exists(),
             "isolated dir must start without a Discord socket"
@@ -456,6 +546,35 @@ mod tests {
         let back = mock.wait_activity(2, Duration::from_secs(2));
         assert_eq!(back["state"], "In the main menu");
         assert!(back.get("details").is_none());
+        let start = &menu["timestamps"]["start"];
+        for (i, party, details) in [
+            (3, None, "Singleplayer (paused)"),
+            (4, Some(3), "Multiplayer"),
+        ] {
+            now += UPDATE_INTERVAL;
+            presence.publish(
+                true,
+                now,
+                Scene::World {
+                    dimension: 0,
+                    biome: Some("minecraft:overworld.forest"),
+                    weather: Weather::Rain,
+                    paused: true,
+                    party,
+                },
+            );
+            let mut expected = json!({
+                "assets":{"large_image":"bta-logo"}, "timestamps":{"start":start},
+                "details":details, "state":"In the Overworld, exploring a forest in the rain"
+            });
+            if party.is_some() {
+                expected["party"] = json!({"size":[3,100]});
+            }
+            assert_eq!(mock.wait_activity(i, Duration::from_secs(2)), expected);
+        }
+        now += UPDATE_INTERVAL;
+        presence.update(true, now, None, false);
+        assert_eq!(mock.wait_activity(5, Duration::from_secs(2)), menu);
 
         presence.publish(false, now, Scene::Menu);
         mock.wait_cleared(Duration::from_secs(2));
@@ -464,28 +583,26 @@ mod tests {
         mock.clear_events();
         let mut presence = Presence::default();
         now = Instant::now();
-        presence.publish(true, now, Scene::Menu);
-        mock.wait_activity(0, Duration::from_secs(2));
+        presence.publish(true, now, forest());
+        let original = mock.wait_activity(0, Duration::from_secs(2));
+        // The mock records each packet before echoing it. Wait for the worker
+        // to consume that reply before disconnecting the socket.
+        let attempts = &presence.worker.as_ref().unwrap().attempts;
+        assert!(attempts.recv_timeout(Duration::from_secs(2)).unwrap());
         let handshakes = mock.handshake_count();
         mock.disconnect();
         mock.wait_idle(Duration::from_secs(2));
         mock.clear_events();
         now += UPDATE_INTERVAL;
-        presence.publish(true, now, Scene::Menu);
-        let until = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < until {
-            assert_eq!(
-                mock.handshake_count(),
-                handshakes,
-                "disconnect must fail a write before the next handshake"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        presence.publish(true, now, forest());
+        let attempts = &presence.worker.as_ref().unwrap().attempts;
+        assert!(!attempts.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(mock.handshake_count(), handshakes);
         now += UPDATE_INTERVAL;
-        presence.publish(true, now, Scene::Menu);
+        presence.publish(true, now, forest());
         mock.wait_handshake(handshakes + 1, Duration::from_secs(2));
         let again = mock.wait_activity(0, Duration::from_secs(2));
-        assert_eq!(again["state"], "In the main menu");
+        assert_eq!(again, original);
 
         drop(presence);
         mock.wait_cleared(Duration::from_secs(2));
@@ -495,23 +612,28 @@ mod tests {
         let restarted = MockDiscord::start(dir.clone(), Duration::ZERO);
         let mut presence = Presence::default();
         now = Instant::now();
-        presence.publish(true, now, Scene::Menu);
-        restarted.wait_activity(0, Duration::from_secs(2));
+        presence.publish(true, now, forest());
+        let before_restart = restarted.wait_activity(0, Duration::from_secs(2));
+        let attempts = &presence.worker.as_ref().unwrap().attempts;
+        assert!(attempts.recv_timeout(Duration::from_secs(2)).unwrap());
         drop(restarted);
         now += UPDATE_INTERVAL;
-        presence.publish(true, now, Scene::Menu);
-        // Let the worker consume and fail the dead-socket write so the 1-slot channel is free.
-        thread::sleep(Duration::from_millis(50));
+        presence.publish(true, now, forest());
+        let attempts = &presence.worker.as_ref().unwrap().attempts;
+        assert!(!attempts.recv_timeout(Duration::from_secs(2)).unwrap());
         let restarted = MockDiscord::start(dir.clone(), Duration::from_millis(200));
         let started = Instant::now();
         now += UPDATE_INTERVAL;
-        presence.publish(true, now, Scene::Menu);
+        presence.publish(true, now, forest());
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "slow Discord handshake must stay off the caller thread"
         );
         restarted.wait_handshake(1, Duration::from_secs(2));
-        restarted.wait_activity(0, Duration::from_secs(2));
+        assert_eq!(
+            restarted.wait_activity(0, Duration::from_secs(2)),
+            before_restart
+        );
         presence.publish(false, now, Scene::Menu);
         restarted.wait_cleared(Duration::from_secs(2));
         restarted.wait_closed(Duration::from_secs(2));
@@ -524,11 +646,78 @@ mod tests {
             started.elapsed() < Duration::from_millis(50),
             "missing Discord must not stall the caller"
         );
-        presence.publish(false, Instant::now(), Scene::Menu);
         assert!(
-            !dir.join("discord-ipc-0").exists(),
-            "absent Discord must not create a socket"
+            !presence
+                .worker
+                .as_ref()
+                .unwrap()
+                .attempts
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
         );
+        assert!(!dir.join("discord-ipc-0").exists());
+        let late = MockDiscord::start(dir.clone(), Duration::ZERO);
+        let sim = Sim::new(bta_world::World::new(
+            123456789,
+            bta_world::WorldType::Empty,
+        ))
+        .unwrap();
+        let now = Instant::now() + UPDATE_INTERVAL;
+        presence.update(true, now, Some(&sim), false);
+        let playing = late.wait_activity(0, Duration::from_secs(2));
+        assert_eq!(playing["details"], "Singleplayer");
+        assert!(!playing.to_string().contains("123456789"));
+        presence.update(true, now + UPDATE_INTERVAL, Some(&sim), true);
+        assert_eq!(
+            late.wait_activity(1, Duration::from_secs(2))["details"],
+            "Singleplayer (paused)"
+        );
+        presence.update(true, now + UPDATE_INTERVAL * 2, None, false);
+        let menu = late.wait_activity(2, Duration::from_secs(2));
+        assert_eq!(
+            menu,
+            json!({"state":"In the main menu","assets":{"large_image":"bta-logo"},"timestamps":playing["timestamps"]})
+        );
+        presence.publish(false, Instant::now(), Scene::Menu);
+        late.wait_cleared(Duration::from_secs(2));
+        drop(late);
+
+        // Hold READY until after disable. Neither the in-flight nor the
+        // queued world may be sent when the handshake eventually completes.
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut presence = Presence::default();
+        presence.publish(true, now, forest());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("waiting for handshake: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(read_packet(&mut stream).unwrap().1["client_id"], CLIENT_ID);
+        presence.publish(true, now + UPDATE_INTERVAL, forest());
+        let started = Instant::now();
+        presence.publish(false, now, Scene::Menu);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        write_packet(
+            &mut stream,
+            1,
+            &json!({"cmd":"DISPATCH","evt":"READY","data":{}}),
+        )
+        .unwrap();
+        let (op, clear) = read_packet(&mut stream).unwrap();
+        assert_eq!(op, 1);
+        assert_eq!(clear.pointer("/args/activity"), Some(&Value::Null));
+        assert_eq!(read_packet(&mut stream).unwrap().0, 2);
     }
 
     #[cfg(unix)]

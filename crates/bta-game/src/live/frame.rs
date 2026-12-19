@@ -76,16 +76,16 @@ impl LiveApp {
         }
         self.update_pause_save(now);
         self.update_music(dt);
-        self.presence.update(
-            super::presence::AVAILABLE
-                && self
-                    .launcher
+        if super::presence::AVAILABLE {
+            self.presence.update(
+                self.launcher
                     .config
                     .option_switch("discord_presence", false),
-            now,
-            self.session.as_ref().map(|s| &s.sim),
-            matches!(self.gui.top(), Some(Screen::Pause)),
-        );
+                now,
+                self.session.as_ref().map(|s| &s.sim),
+                matches!(self.gui.top(), Some(Screen::Pause)),
+            );
+        }
         self.poll_controllers(now, dt as f32);
         let in_game = self.gui.in_game() && self.session.is_some();
         if !in_game {

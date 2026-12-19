@@ -1049,6 +1049,13 @@ pub(crate) mod tests {
             .unwrap();
             let partial = GameConfig::load_from(&path).unwrap();
             assert!(!partial.option_switch("discord_presence", false));
+            partial.save_to(&path).unwrap();
+            assert!(
+                !fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("discord_presence")
+            );
+            assert_eq!(GameConfig::load_from(&path).unwrap(), partial);
             assert_eq!(partial.option_value("item_descriptions", 0.), 1.);
             assert_eq!(partial.render_distance, 32);
             assert_eq!(partial.fov, 75.5);
