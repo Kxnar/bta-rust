@@ -21,18 +21,19 @@ pub(super) fn max_light(a: u8, b: u8) -> u8 {
     (a & 0xf0).max(b & 0xf0) | (a & 15).max(b & 15)
 }
 
-// ChunkCache.getLightIndex: water has Block.isLitInteriorSurface set.
-// Faces facing water sample the brightest saved sky and block light independently.
+// ChunkCache.getLightIndex: lit-interior blocks take the brighter saved sky
+// and block light from the six neighboring cells.
 #[inline]
 pub(super) fn render_light(
     n: &SectionNeighborhood,
+    table: &BlockTable,
     id: u16,
     x: i32,
     y: i32,
     z: i32,
     saved: u8,
 ) -> u8 {
-    if !matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING) {
+    if !table.is_lit_interior_surface(id) {
         return saved;
     }
     [

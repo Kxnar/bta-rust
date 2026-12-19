@@ -163,7 +163,15 @@ impl Scratch {
                         id,
                         meta: center.data[i],
                         opaque,
-                        light: render_light(n, id, x as i32, y as i32, z as i32, (sky << 4) | blk),
+                        light: render_light(
+                            n,
+                            table,
+                            id,
+                            x as i32,
+                            y as i32,
+                            z as i32,
+                            (sky << 4) | blk,
+                        ),
                         ao: cell_ao(id, opaque, leaf_shadow),
                     };
                 }
@@ -180,7 +188,7 @@ impl Scratch {
                 id,
                 meta,
                 opaque,
-                light: render_light(n, id, x, y, z, n.packed_light(x, y, z)),
+                light: render_light(n, table, id, x, y, z, n.packed_light(x, y, z)),
                 ao: cell_ao(id, opaque, leaf_shadow),
             }
         };
@@ -1118,6 +1126,99 @@ mod tests {
             assert_eq!(cell_ao(290, false, true), 8); // Oak leaves.
             assert_eq!(cell_ao(290, false, false), 0);
             assert_eq!(cell_ao(STONE, true, false), 10);
+        }
+        {
+            use bta_core::chunk::ChunkData;
+            use bta_world::{BlockPos, World, WorldType};
+
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let assets = PreparedAssets::load(&cache).unwrap();
+            let table = BlockTable::from_registry(&assets.registry);
+            assert!(!table.is_opaque(700));
+            assert!(table.is_lit_interior_surface(700));
+            let face_sky = |mesh: &SectionMesh, origin: [u16; 3], direction: u8| {
+                mesh.quads
+                    .iter()
+                    .chain(&mesh.cutout_quads)
+                    .map(|q| q.unpack())
+                    .filter(|q| q.direction == direction && q.origin == origin)
+                    .flat_map(|q| q.light)
+                    .map(|light| light >> 4)
+                    .collect::<Vec<_>>()
+            };
+            let mut world = World::new(0, WorldType::Empty);
+            world.blocks = table.clone();
+            world.insert_chunk(ChunkData::default(), false);
+            world.insert_chunk(
+                ChunkData {
+                    x_pos: 1,
+                    ..Default::default()
+                },
+                false,
+            );
+            // Interior: opaque stone beside farmland in daylight.
+            assert!(world.set_block(BlockPos { x: 8, y: 8, z: 8 }, STONE, 0));
+            assert!(world.set_block(BlockPos { x: 9, y: 8, z: 8 }, 700, 0));
+            assert_eq!(
+                world.packed_light(BlockPos { x: 9, y: 8, z: 8 }),
+                0,
+                "farmland stores no light of its own"
+            );
+            assert_eq!(
+                world.packed_light(BlockPos { x: 9, y: 9, z: 8 }),
+                0xf0,
+                "air above farmland stays daylit"
+            );
+            let interior = mesh_section_lit(
+                &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                &assets,
+                &table,
+                SeasonState::new(0),
+                MeshOptions {
+                    greedy_meshing: false,
+                    ..Default::default()
+                },
+                true,
+            );
+            let stone_face = face_sky(&interior, [9 * 16, 8 * 16, 8 * 16], 5);
+            assert!(
+                !stone_face.is_empty(),
+                "stone east face beside farmland should be meshed"
+            );
+            assert!(
+                stone_face.iter().all(|&sky| sky >= 14),
+                "stone face beside farmland sampled dark light {stone_face:?}"
+            );
+            // Section border: farmland at local x=15, stone in the next chunk.
+            assert!(world.set_block(BlockPos { x: 15, y: 8, z: 8 }, 700, 0));
+            assert!(world.set_block(BlockPos { x: 16, y: 8, z: 8 }, STONE, 0));
+            assert_eq!(world.packed_light(BlockPos { x: 15, y: 8, z: 8 }), 0);
+            let border = mesh_section_lit(
+                &world
+                    .snapshot_section_3x3(SectionPos { x: 1, y: 0, z: 0 })
+                    .unwrap(),
+                &assets,
+                &table,
+                SeasonState::new(0),
+                MeshOptions {
+                    greedy_meshing: false,
+                    ..Default::default()
+                },
+                true,
+            );
+            let border_face = face_sky(&border, [0, 8 * 16, 8 * 16], 4);
+            assert!(
+                !border_face.is_empty(),
+                "stone west face beside border farmland should be meshed"
+            );
+            assert!(
+                border_face.iter().all(|&sky| sky >= 14),
+                "border stone face beside farmland sampled dark light {border_face:?}"
+            );
         }
     }
 

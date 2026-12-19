@@ -783,7 +783,7 @@ impl BlockTable {
     pub(crate) fn fluid_blocks(&self, id: u16) -> bool {
         self.props(id).fluid_blocks
     }
-    pub(crate) fn is_lit_interior_surface(&self, id: u16) -> bool {
+    pub fn is_lit_interior_surface(&self, id: u16) -> bool {
         // Pinned block flags for callers with an older or built-in registry.
         self.props(id).lit_interior_surface.unwrap_or({
             matches!(
