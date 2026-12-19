@@ -1417,6 +1417,10 @@ mod tests {
             let ui = &rows[1].1;
             assert_eq!(ui.len(), 13);
             assert_eq!(ui[5].label(), "Chat Visibility");
+            assert_eq!(
+                rows[2].1.iter().map(|o| o.label()).collect::<Vec<_>>(),
+                ["Enable Item Clumping", "Autosave"]
+            );
             let (padding, font) = (ui[2], ui[4]);
             let mut config = GameConfig::default();
             assert_eq!(

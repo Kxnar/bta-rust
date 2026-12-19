@@ -174,7 +174,9 @@ General supports Item Descriptions and Show Food Regen. Crafting hints follow
 Swap Crafting Buttons. The creative palette includes tagged filled buckets.
 The HUD editor moves 11 components, including the hotbar, health, chat, and
 subtitles. Native controller tests use a virtual SDL gamepad. Optional local cape
-art follows the Cape setting. The Discord Rich Presence switch defaults off.
+art follows the Cape setting. Java 8.0.1 shows Discord Rich Presence on
+General → Miscellaneous (default off). BTA-Rust keeps that switch unavailable
+until the remaining IPC and multiplayer gaps are closed.
 Arbitrary custom item data and specialized HUD and Debug tools still have
 coverage gaps beyond the stock catalog.
 
