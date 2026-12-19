@@ -1251,7 +1251,9 @@ impl Player {
         if !self.sleeping && head_in_wall(w, self.eye(), 0.6) {
             self.hurt_in_environment(w, 1, None);
         }
-        if !self.dead && !self.creative() && self.head_in_water_or_acid(w) {
+        // Mob.trySuffocate: Player.canBreatheUnderwater is
+        // gamemode.hasInvulnerablePlayer(), so Creative and Spectator keep air.
+        if !self.dead && !self.gamemode.invulnerable() && self.head_in_water_or_acid(w) {
             self.air_supply -= 1;
             if self.air_supply == -20 {
                 self.air_supply = 0;
