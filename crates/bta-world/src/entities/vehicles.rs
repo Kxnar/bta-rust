@@ -674,16 +674,15 @@ impl Entities {
         let pig_seat = |position| (position + DVec3::Y * (PIG_RIDE_HEIGHT + riding_height), 0.0);
         let mut seat = None;
         self.boat_indices.clear();
-        let mut extra = std::mem::take(&mut self.extra);
-        for index in 0..extra.len() {
-            if extra[index].state.kind == WorldEntityKind::Boat && self.boat_indices.is_empty()
+        for index in 0..self.extra.len() {
+            if self.extra[index].state.kind == WorldEntityKind::Boat && self.boat_indices.is_empty()
             {
                 self.boat_indices.extend(
-                    (index..extra.len())
-                        .filter(|&i| extra[i].state.kind == WorldEntityKind::Boat),
+                    (index..self.extra.len())
+                        .filter(|&i| self.extra[i].state.kind == WorldEntityKind::Boat),
                 );
             }
-            let (before, rest) = extra.split_at_mut(index);
+            let (before, rest) = self.extra.split_at_mut(index);
             let (e, after) = rest.split_first_mut().unwrap();
             if e.asleep || !w.has_chunk(crate::sim::column(e.state.position)) {
                 continue;
@@ -763,7 +762,6 @@ impl Entities {
                 seat = Some((position, e.state.yaw - previous_yaw));
             }
         }
-        self.extra = extra;
         if let Some(e) = self.list.iter().find(|e| rider == Some(e.state.id)) {
             seat = Some(pig_seat(e.state.position));
         }
@@ -1525,28 +1523,35 @@ mod damage_tests {
             let cart = &mut entities.extra[0];
             cart.original.insert("Type".into(), Tag::Int(2));
             cart.original.insert("PushX".into(), Tag::Double(1.));
-            // Missing Fuel is treated as 0, matching EntityMinecart.getFuel.
-            let mut smoked = false;
-            for _ in 0..24 {
-                let mut smoke = Vec::new();
+            // Missing Fuel defaults to zero. Seed 12345 burns on iteration six.
+            cart.rng = JavaRandom::new(12345);
+            let mut smoke = Vec::new();
+            for _ in 0..3 {
                 cart.cart(&world, None, &mut [], &mut [], &mut smoke);
-                for pos in smoke {
-                    smoked = true;
-                    assert!(close(pos.y, cart.state.position.y + 0.8));
-                    assert!(close(pos.x, cart.state.position.x));
-                    assert!(close(pos.z, cart.state.position.z));
-                }
-                if cart.original.get("Fuel") == Some(&Tag::Int(-1)) {
-                    break;
-                }
             }
-            assert!(smoked);
+            assert_eq!(smoke.len(), 1);
+            assert!(smoke[0].distance(DVec3::new(4.926060826175078, 11.3, 8.5)) < 1e-12);
             assert_eq!(cart.original.get("Fuel"), Some(&Tag::Int(-1)));
             assert!(!cart.original.contains_key("PushX"));
             assert!(!cart.original.contains_key("PushZ"));
             let coast = cart.velocity.x;
             tick(&world, cart);
             assert!(cart.velocity.x < coast);
+
+            // Seed zero burns on iteration three, before the second move of tick two.
+            cart.state.position = DVec3::new(4.5, 10.5, 8.5);
+            cart.velocity = DVec3::ZERO;
+            cart.rng = JavaRandom::new(0);
+            cart.original.insert("Fuel".into(), Tag::Int(1200));
+            cart.original.insert("PushX".into(), Tag::Double(1.));
+            smoke.clear();
+            for _ in 0..2 {
+                cart.cart(&world, None, &mut [], &mut [], &mut smoke);
+            }
+            assert_eq!(cart.original.get("Fuel"), Some(&Tag::Int(1199)));
+            assert_eq!(smoke.len(), 1);
+            assert!(smoke[0].distance(DVec3::new(4.6062912, 11.3, 8.5)) < 1e-12);
+            assert!(close(cart.state.position.x, 4.6968316416));
         }
     }
 }

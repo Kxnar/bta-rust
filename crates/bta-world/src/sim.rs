@@ -1369,9 +1369,10 @@ impl Sim {
             self.player.velocity,
             &mut events,
         );
-        for position in self.entities.cart_smoke.drain(..) {
-            self.particle(ParticleKind::LargeSmoke, position);
+        for i in 0..self.entities.cart_smoke.len() {
+            self.particle(ParticleKind::LargeSmoke, self.entities.cart_smoke[i]);
         }
+        self.entities.cart_smoke.clear();
         if let Some(id) = sneaking_cart
             && self.mounted == Some(id)
             && self.player.crouched
