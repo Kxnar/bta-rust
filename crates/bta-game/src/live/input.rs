@@ -312,7 +312,7 @@ impl LiveApp {
                         Some("options.showItemDebugInfo"),
                         false,
                     ),
-                    "clear_chat" => self.gui.chat.log.clear(),
+                    "clear_chat" => self.gui.chat.clear_messages(),
                     "debug_texture_atlas" => self.gui.push(Screen::TextureViewer),
                     "debug_texture_layer" => self.gui.debug_viewers.next_texture_layer(),
                     "debug_reload_chunks" => {
@@ -829,6 +829,12 @@ impl LiveApp {
                     *wheeled = true;
                 }
                 self.launcher.config.flight_speed = v;
+                let lang = &self.assets.lang;
+                self.gui.hud.show_option_feedback(flight_speed_feedback(
+                    lang.translate("options.flightSpeed"),
+                    lang.translate("options.off"),
+                    v,
+                ));
                 if let Err(error) = self.launcher.save_config() {
                     self.gui
                         .set_status(format!("saving options failed: {error:#}"));
@@ -967,6 +973,16 @@ pub(crate) fn next_immersive_mode(mode: u8) -> u8 {
     (mode + 1) % 3
 }
 
+/// `HudComponents.DYNAMIC_TOOLTIP.setOptionNameAndValueString(FLIGHT_SPEED)`.
+/// `OptionFloat.getDisplayString` truncates `value * 100` and uses `options.off` at 0.
+fn flight_speed_feedback(name: &str, off: &str, speed: f32) -> String {
+    if speed == 0.0 {
+        format!("{name}: {off}")
+    } else {
+        format!("{name}: {}%", (speed * 100.0) as i32)
+    }
+}
+
 /// Ctrl + wheel while creative-flying: the flight speed in `0.05` steps, `0..=5`.
 pub(crate) fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
     if scroll == 0.0 {
@@ -1035,6 +1051,18 @@ mod tests {
                 (wheel_flight_speed(1.0, -3.0) - 0.95).abs() < 1e-6,
                 "one step per read"
             );
+            for (speed, value) in [
+                (0.0, "OFF"),
+                (0.5, "50%"),
+                (1.05, "104%"),
+                (4.95, "494%"),
+                (5.0, "500%"),
+            ] {
+                assert_eq!(
+                    flight_speed_feedback("Flight Speed", "OFF", speed),
+                    format!("Flight Speed: {value}")
+                );
+            }
             assert_eq!(wheel_flight_speed(1.0, 0.0), 1.0);
             assert_eq!(wheel_flight_speed(0.02, -1.0), 0.0);
             assert_eq!(wheel_flight_speed(4.99, 1.0), 5.0);

@@ -338,7 +338,13 @@ pub(super) fn tick_projectile(
         e.velocity = (e.velocity - normal * incident) * 0.6 - normal * incident * 0.4;
         if hit.face == crate::Direction::Up && incident.abs() < 0.25 {
             e.velocity = DVec3::ZERO;
+            // ProjectileCannonballBouncy.tick returns before largesmoke.
+            return true;
         }
+        effects.particles.push(crate::sim::ParticleEvent {
+            position: e.state.position,
+            kind: crate::sim::ParticleKind::LargeSmoke,
+        });
         return true;
     }
     if (strike.is_some() || block.is_some()) && !(kind == GoldenArrow && strike.is_some()) {
@@ -460,6 +466,14 @@ pub(super) fn tick_projectile(
                     blast,
                 ));
             }
+            // Projectile.tick still runs afterTick after onHit removes a
+            // regular cannonball, which moves then spawns largesmoke.
+            if kind == Cannonball && !bouncy {
+                effects.particles.push(crate::sim::ParticleEvent {
+                    position: p + e.velocity,
+                    kind: crate::sim::ParticleKind::LargeSmoke,
+                });
+            }
             return false;
         }
     }
@@ -477,8 +491,17 @@ pub(super) fn tick_projectile(
             }
         }
         e.state.position += e.velocity;
-        if arrow {
+        if arrow || kind == Cannonball {
             e.update_arrow_rotation();
+        }
+        if kind == Cannonball {
+            // Regular afterTick smokes after super.afterTick; the bouncy
+            // override smokes after the move and before drag. Both land on
+            // the post-move position.
+            effects.particles.push(crate::sim::ParticleEvent {
+                position: e.state.position,
+                kind: crate::sim::ParticleKind::LargeSmoke,
+            });
         }
         if wet {
             for _ in 0..4 {
@@ -940,6 +963,41 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cannonball_after_tick_spawns_largesmoke() {
+        use crate::sim::ParticleKind;
+        let mut world = World::new(17, crate::WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        let mut player = crate::Player::new(DVec3::ZERO);
+        for bouncy in [false, true] {
+            let start = DVec3::new(2., 12., 5.);
+            let velocity = DVec3::X * 0.6;
+            let mut ball = Entity::new(3, WorldEntityKind::Cannonball, start, velocity);
+            ball.init_arrow_rotation();
+            if bouncy {
+                ball.original
+                    .insert("BtaRustBounceFuse".into(), Tag::Byte(50));
+            }
+            let mut effects = TickEffects::default();
+            for i in 0..5 {
+                assert!(tick_projectile(
+                    &mut ball,
+                    &world,
+                    &mut player,
+                    &[],
+                    &mut effects
+                ));
+                let smoke: Vec<_> = effects
+                    .particles
+                    .iter()
+                    .filter(|p| p.kind == ParticleKind::LargeSmoke)
+                    .collect();
+                assert_eq!(smoke.len(), i + 1, "bouncy={bouncy}");
+                assert_eq!(smoke[i].position, ball.state.position);
             }
         }
     }

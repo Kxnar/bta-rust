@@ -142,6 +142,8 @@ impl LiveApp {
         self.audio.stop_music();
         self.audio.stop_music();
         self.session = None;
+        // A new `PlayerLocal` starts with an empty chat log and send history.
+        self.gui.reset_chat_for_session();
         self.launcher.config.extra.remove("show_collision_boxes");
         self.render_distance = render_distance;
         self.ensure_renderer()?;
@@ -386,7 +388,10 @@ impl LiveApp {
                         .save_dirty_chunks()
                         .context("saving world")
                         .inspect_err(|e| tracing::error!("save failed: {e:#}"))?;
-                    tracing::info!(elapsed_ms = app::ms_since(start), "world saved");
+                    tracing::info!(
+                        elapsed_ms = app::ms_since(start),
+                        "world saved (before session drop)"
+                    );
                 }
                 drop(session);
                 Ok(())
@@ -400,27 +405,43 @@ impl LiveApp {
     }
 
     pub(super) fn quit_to_title(&mut self) {
+        let start = Instant::now();
         tracing::info!("returning to title");
+        self.restore_photo_clock();
+        let music_start = Instant::now();
         self.audio.stop_music();
+        let music_ms = app::ms_since(music_start);
         self.launcher.config.extra.remove("show_collision_boxes");
         self.pause_save = None;
         self.gui.pause_saving_since = None;
         // Release renderer references while Session still holds chunk Arcs so
         // deallocation runs off the main thread when Session drops.
+        let renderer_start = Instant::now();
         if let Some(r) = &mut self.renderer
             && let Err(e) = r.clear_world()
         {
             tracing::warn!("renderer world cleanup failed: {e:#}");
         }
+        let renderer_cleanup_ms = app::ms_since(renderer_start);
+        let summary_and_spawn_start = Instant::now();
         if let Some(session) = self.session.take() {
             self.update_closed_world_summary(&session);
             self.spawn_close_session(session);
         }
-        self.gui.stack.clear();
-        self.gui.push(Screen::Title);
+        let summary_and_spawn_ms = app::ms_since(summary_and_spawn_start);
+        // `Minecraft.displayScreen(ScreenMainMenu)` calls `hudIngame.clearChatMessages()`.
+        self.gui.return_to_title();
+        tracing::info!(
+            music_ms,
+            renderer_cleanup_ms,
+            summary_and_spawn_ms,
+            elapsed_ms = app::ms_since(start),
+            "title screen queued; world save continues in background"
+        );
     }
 
     pub(super) fn exit_app(&mut self, el: &ActiveEventLoop) {
+        self.restore_photo_clock();
         self.audio.stop_music();
         // Hide the window immediately so exiting feels instantaneous while
         // final world saves and GPU teardown complete cleanly before exit.

@@ -904,6 +904,211 @@ const RULE_ARGUMENTS: &[(&str, &str)] = &[
     ("treecapitator", "value"),
 ];
 
+const SELECTORS: [&str; 5] = ["@a", "@e", "@p", "@r", "@s"];
+const BOOL_VALUES: [&str; 2] = ["false", "true"];
+const FIRE_SPREAD_VALUES: [&str; 3] = ["all", "foliage", "none"];
+const FILL_MODES: [&str; 5] = ["destroy", "hollow", "keep", "outline", "replace"];
+const CLONE_FILTERS: [&str; 3] = ["filtered", "masked", "replace"];
+const CLONE_MOVE_MODES: [&str; 3] = ["force", "move", "normal"];
+const DAMAGE_TYPES: [&str; 6] = [
+    "damagetype.blast",
+    "damagetype.combat",
+    "damagetype.drown",
+    "damagetype.fall",
+    "damagetype.fire",
+    "damagetype.generic",
+];
+const DIMENSIONS: [&str; 3] = ["drift", "nether", "overworld"];
+// CommandHelper.init registers WorldFeature simple names without the prefix.
+const WORLD_FEATURES: [&str; 53] = [
+    "Algae",
+    "Cactus",
+    "CherryTreeFancy",
+    "Clay",
+    "DeadBush",
+    "Dungeon",
+    "Fire",
+    "Flowers",
+    "Glowstone",
+    "GrassPatch",
+    "HangingDungeonBasalt",
+    "HangingDungeonGloomstone",
+    "HangingDungeonNetherrack",
+    "HangingDungeonSlate",
+    "Labyrinth",
+    "Lake",
+    "Liquid",
+    "Meadow",
+    "MudPatch",
+    "NetherSpring",
+    "Ore",
+    "Permaice",
+    "Pumice",
+    "Pumpkin",
+    "RichScorchedDirt",
+    "SpinifexPatch",
+    "Sponge",
+    "SpoonerTree",
+    "SpoonerTreeBamboo",
+    "SpoonerTreeCone",
+    "SpoonerTreeMangrove",
+    "SpoonerTreeNormal",
+    "SpoonerTreePalm",
+    "SpoonerTreeProcedural",
+    "SpoonerTreeRainforest",
+    "SpoonerTreeRound",
+    "SpoonerTreeStick",
+    "SugarCane",
+    "SugarCaneTall",
+    "TallGrass",
+    "Tree",
+    "TreeCaatinga",
+    "TreeCherry",
+    "TreeEucalyptus",
+    "TreeFancy",
+    "TreeFancyRainforest",
+    "TreePalm",
+    "TreeShapeSwamp",
+    "TreeShrub",
+    "TreeTaigaBushy",
+    "TreeTaigaTall",
+    "TreeTall",
+    "TreeThorn",
+];
+
+fn ascii_prefix(candidate: &str, partial: &str) -> bool {
+    candidate
+        .get(..partial.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(partial))
+}
+
+fn prefix_matches(candidate: &str, partial: &str) -> bool {
+    ascii_prefix(candidate, partial) && candidate != partial
+}
+
+// CommandHelper.getStringToSuggest: full id, then the segment after ':' or '.'.
+fn namespaced_suggestion<'a>(full: &'a str, partial: &str) -> Option<&'a str> {
+    if ascii_prefix(full, partial) {
+        return Some(full);
+    }
+    let short = if let Some((_, short)) = full.split_once(':') {
+        short
+    } else {
+        full.split_once('.')?.1
+    };
+    ascii_prefix(short, partial).then_some(short)
+}
+
+fn is_clone_coord(token: &str) -> bool {
+    integer_coordinate(token, 0.0, false).is_some()
+}
+
+fn clone_argument_suggestions(line: &str, parts: &[&str], sim: Option<&Sim>) -> Vec<String> {
+    let ["clone", rest @ ..] = parts else {
+        return Vec::new();
+    };
+    let Some((partial, mut args)) = rest.split_last() else {
+        return Vec::new();
+    };
+    if args.is_empty() {
+        return complete_partial(line, partial, ["from"]);
+    }
+    if args[0] == "from" {
+        if args.len() == 1 {
+            return complete_partial(line, partial, DIMENSIONS);
+        }
+        args = &args[2..];
+    }
+    if args.len() < 6 {
+        return Vec::new();
+    }
+    if !args[..6].iter().copied().all(is_clone_coord) {
+        return Vec::new();
+    }
+    args = &args[6..];
+    if args.is_empty() {
+        return complete_partial(line, partial, ["to"]);
+    }
+    if args[0] == "to" {
+        if args.len() == 1 {
+            return complete_partial(line, partial, DIMENSIONS);
+        }
+        args = &args[2..];
+    }
+    if args.len() < 3 {
+        return Vec::new();
+    }
+    if !args[..3].iter().copied().all(is_clone_coord) {
+        return Vec::new();
+    }
+    match &args[3..] {
+        [] => complete_partial(line, partial, CLONE_FILTERS),
+        ["replace" | "masked"] => complete_partial(line, partial, CLONE_MOVE_MODES),
+        ["filtered"] => block_id_suggestions(line, partial, sim),
+        ["filtered", _] => complete_partial(line, partial, CLONE_MOVE_MODES),
+        _ => Vec::new(),
+    }
+}
+
+fn block_id_suggestions(line: &str, partial: &str, sim: Option<&Sim>) -> Vec<String> {
+    sim.map_or_else(Vec::new, |sim| {
+        complete_namespaced(
+            line,
+            partial,
+            sim.registry
+                .blocks
+                .iter()
+                .map(|def| def.namespace_id.as_str()),
+        )
+    })
+}
+
+fn complete_partial(
+    line: &str,
+    partial: &str,
+    options: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Vec<String> {
+    let head = line.rsplit_once(' ').map_or(line, |(head, _)| head);
+    let mut names: Vec<String> = options
+        .into_iter()
+        .filter(|option| prefix_matches(option.as_ref(), partial))
+        .map(|option| format!("{head} {}", option.as_ref()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn complete_namespaced<'a>(
+    line: &str,
+    partial: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let head = line.rsplit_once(' ').map_or(line, |(head, _)| head);
+    let mut names: Vec<String> = ids
+        .into_iter()
+        .filter_map(|id| namespaced_suggestion(id, partial))
+        .filter(|id| *id != partial)
+        .map(|id| format!("{head} {id}"))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn game_rule_values(name: &str) -> &'static [&'static str] {
+    match name {
+        "fireSpread" => &FIRE_SPREAD_VALUES,
+        "randomTickSpeed" | "itemDespawnDelay" | "playerItemDespawnDelay" => &[],
+        _ if RULE_ARGUMENTS.iter().any(|&(key, _)| key == name) => &BOOL_VALUES,
+        _ => &[],
+    }
+}
+
+fn entity_id_suggestions(line: &str, partial: &str) -> Vec<String> {
+    complete_namespaced(line, partial, mobspawning::ENTITIES)
+}
+
 fn admin_help() -> Vec<String> {
     let mut lines = [
         "/achievement (grant|revoke)",
@@ -1478,11 +1683,14 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
             })
             .map(|key| format!("/particle {key}"))
             .collect(),
-        ["playsound", event, partial] => sound::CATEGORIES
-            .into_iter()
-            .filter(|(key, _)| key.starts_with(&partial.to_ascii_lowercase()))
-            .map(|(key, _)| format!("/playsound {event} {key}"))
-            .collect(),
+        ["playsound", _, partial] => complete_partial(
+            line,
+            partial,
+            sound::CATEGORIES
+                .into_iter()
+                .map(|(key, _)| key.to_ascii_uppercase()),
+        ),
+        ["playsound", _, _, partial] => complete_partial(line, partial, SELECTORS),
         ["mobspawning", "hostile" | "passive", partial] | ["mobspawning", "set", _, partial] => {
             ["false", "true"]
                 .into_iter()
@@ -1502,23 +1710,52 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
                 .map(|name| format!("/{name}"))
                 .collect()
         }
-        ["summon", partial] => {
-            let prefix = partial.to_ascii_lowercase();
-            let mut matches: Vec<_> = mobspawning::ENTITIES
-                .into_iter()
-                .filter_map(|full| {
-                    if full.starts_with(&prefix) {
-                        Some(full)
-                    } else {
-                        full.strip_prefix("minecraft:")
-                            .filter(|id| id.starts_with(&prefix))
-                    }
-                })
-                .filter(|id| id != partial)
-                .map(|id| format!("/summon {id}"))
-                .collect();
-            matches.sort();
-            matches
+        ["summon", partial] => entity_id_suggestions(line, partial),
+        ["gamerule" | "gr", partial] => {
+            complete_partial(line, partial, RULE_ARGUMENTS.iter().map(|&(name, _)| name))
+        }
+        ["gamerule" | "gr", rule, partial] => {
+            complete_partial(line, partial, game_rule_values(rule))
+        }
+        ["mobspawning", "set", partial] => entity_id_suggestions(line, partial),
+        ["gamemode", _, partial] | ["particle", _, partial] | ["testfor", "entity", partial] => {
+            complete_partial(line, partial, SELECTORS)
+        }
+        ["damage", _, partial] => complete_namespaced(line, partial, DAMAGE_TYPES),
+        ["place" | "gen" | "generate", partial] => complete_partial(line, partial, WORLD_FEATURES),
+        ["clone", ..] => clone_argument_suggestions(line, parts.as_slice(), sim),
+        ["fill", _, _, _, _, _, _, _, partial] => complete_partial(line, partial, FILL_MODES),
+        ["achievement", "grant" | "revoke", partial] => {
+            let mut names = complete_partial(line, partial, ["*"]);
+            if let Some(sim) = sim {
+                names.extend(complete_namespaced(
+                    line,
+                    partial,
+                    sim.registry
+                        .achievements
+                        .iter()
+                        .map(|def| def.name_key.as_str()),
+                ));
+                names.sort();
+                names.dedup();
+            }
+            names
+        }
+        ["biome", "set" | "locate", partial] => sim.map_or_else(Vec::new, |sim| {
+            complete_namespaced(
+                line,
+                partial,
+                sim.registry
+                    .biomes
+                    .iter()
+                    .map(|def| def.registry_key.as_str()),
+            )
+        }),
+        ["setblock", _, _, _, partial]
+        | ["fill", _, _, _, _, _, _, partial]
+        | ["testfor", "block", partial]
+        | ["fill", _, _, _, _, _, _, _, "replace", partial] => {
+            block_id_suggestions(line, partial, sim)
         }
         [c, partial] => {
             let opts: Vec<String> = match *c {
@@ -1546,10 +1783,13 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
                     names.sort();
                     return names;
                 }
+                "teleport" | "tp" => SELECTORS
+                    .into_iter()
+                    .chain(DIMENSIONS)
+                    .map(String::from)
+                    .collect(),
                 "give" | "clear" | "kill" | "damage" | "heal" | "message" | "msg" | "whisper"
-                | "tell" | "tellraw" | "teleport" | "tp" => {
-                    ["@a", "@e", "@p", "@r", "@s"].map(String::from).to_vec()
-                }
+                | "tell" | "tellraw" => SELECTORS.map(String::from).to_vec(),
                 "spawn" => ["@a", "@e", "@p", "@r", "@s", "get"]
                     .map(String::from)
                     .to_vec(),
@@ -1625,6 +1865,261 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
 mod tests {
     use super::*;
     use bta_world::{World, WorldType};
+
+    #[test]
+    fn gamerule_tab_completion_matches_java() {
+        let keys = [
+            "/gamerule allowSleeping",
+            "/gamerule allowSprinting",
+            "/gamerule doDaylightCycle",
+            "/gamerule doExplosionGriefing",
+            "/gamerule doFireBurn",
+            "/gamerule doInstantHealing",
+            "/gamerule doLightningBurn",
+            "/gamerule doMobGriefing",
+            "/gamerule doNightmares",
+            "/gamerule doSeasonalGrowth",
+            "/gamerule doWeatherCycle",
+            "/gamerule dwarfMode",
+            "/gamerule fireSpread",
+            "/gamerule itemDespawnDelay",
+            "/gamerule keepInventory",
+            "/gamerule playerItemDespawnDelay",
+            "/gamerule randomTickSpeed",
+            "/gamerule treecapitator",
+        ];
+        assert_eq!(completions("/gamerule ", None), keys);
+        assert_eq!(
+            completions("/gamerule do", None),
+            [
+                "/gamerule doDaylightCycle",
+                "/gamerule doExplosionGriefing",
+                "/gamerule doFireBurn",
+                "/gamerule doInstantHealing",
+                "/gamerule doLightningBurn",
+                "/gamerule doMobGriefing",
+                "/gamerule doNightmares",
+                "/gamerule doSeasonalGrowth",
+                "/gamerule doWeatherCycle",
+            ]
+        );
+        assert_eq!(
+            completions("/gamerule doD", None),
+            ["/gamerule doDaylightCycle"]
+        );
+        assert_eq!(
+            completions("/gr ", None),
+            keys.map(|line| line.replacen("/gamerule", "/gr", 1))
+        );
+        assert_eq!(
+            completions("/gamerule doDaylightCycle ", None),
+            [
+                "/gamerule doDaylightCycle false",
+                "/gamerule doDaylightCycle true"
+            ]
+        );
+        assert_eq!(
+            completions("/gamerule keepInventory t", None),
+            ["/gamerule keepInventory true"]
+        );
+        assert_eq!(
+            completions("/gamerule fireSpread ", None),
+            [
+                "/gamerule fireSpread all",
+                "/gamerule fireSpread foliage",
+                "/gamerule fireSpread none",
+            ]
+        );
+        assert_eq!(
+            completions("/gr fireSpread F", None),
+            ["/gr fireSpread foliage"]
+        );
+        assert!(completions("/gamerule randomTickSpeed ", None).is_empty());
+        assert_eq!(
+            complete("/gamerule ", 0, None).as_deref(),
+            Some("/gamerule allowSleeping")
+        );
+        assert_eq!(
+            complete("/gamerule ", 1, None).as_deref(),
+            Some("/gamerule allowSprinting")
+        );
+        assert_eq!(
+            complete("/gamerule do", 0, None).as_deref(),
+            Some("/gamerule doDaylightCycle")
+        );
+        assert_eq!(
+            completions("/mobspawning set ", None)
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                "/mobspawning set minecraft:arrow",
+                "/mobspawning set minecraft:arrow_flaming"
+            ]
+        );
+        assert_eq!(
+            completions("/playsound random.click ", None),
+            [
+                "/playsound random.click CAVE_SOUNDS",
+                "/playsound random.click ENTITY_SOUNDS",
+                "/playsound random.click GUI_SOUNDS",
+                "/playsound random.click MUSIC",
+                "/playsound random.click WEATHER_SOUNDS",
+                "/playsound random.click WORLD_SOUNDS",
+            ]
+        );
+        assert_eq!(
+            completions("/gamemode creative ", None),
+            [
+                "/gamemode creative @a",
+                "/gamemode creative @e",
+                "/gamemode creative @p",
+                "/gamemode creative @r",
+                "/gamemode creative @s",
+            ]
+        );
+        assert_eq!(
+            completions("/damage @s ", None),
+            [
+                "/damage @s damagetype.blast",
+                "/damage @s damagetype.combat",
+                "/damage @s damagetype.drown",
+                "/damage @s damagetype.fall",
+                "/damage @s damagetype.fire",
+                "/damage @s damagetype.generic",
+            ]
+        );
+        assert_eq!(completions("/place Ca", None), ["/place Cactus"]);
+        assert_eq!(
+            completions("/fill 0 0 0 1 1 1 block/stone ", None),
+            [
+                "/fill 0 0 0 1 1 1 block/stone destroy",
+                "/fill 0 0 0 1 1 1 block/stone hollow",
+                "/fill 0 0 0 1 1 1 block/stone keep",
+                "/fill 0 0 0 1 1 1 block/stone outline",
+                "/fill 0 0 0 1 1 1 block/stone replace",
+            ]
+        );
+        assert_eq!(
+            completions("/gamerule Do", None),
+            [
+                "/gamerule doDaylightCycle",
+                "/gamerule doExplosionGriefing",
+                "/gamerule doFireBurn",
+                "/gamerule doInstantHealing",
+                "/gamerule doLightningBurn",
+                "/gamerule doMobGriefing",
+                "/gamerule doNightmares",
+                "/gamerule doSeasonalGrowth",
+                "/gamerule doWeatherCycle",
+            ]
+        );
+        assert_eq!(
+            completions("/playsound random.click m", None),
+            ["/playsound random.click MUSIC"]
+        );
+        assert_eq!(
+            completions("/playsound random.click music", None),
+            ["/playsound random.click MUSIC"]
+        );
+        assert!(completions("/playsound random.click MUSIC", None).is_empty());
+        assert_eq!(
+            completions("/particle flame @", None),
+            [
+                "/particle flame @a",
+                "/particle flame @e",
+                "/particle flame @p",
+                "/particle flame @r",
+                "/particle flame @s",
+            ]
+        );
+        assert_eq!(completions("/damage @s b", None), ["/damage @s blast"]);
+        assert_eq!(
+            completions("/damage @s damagetype.b", None),
+            ["/damage @s damagetype.blast"]
+        );
+        assert!(completions("/damage @s blast", None).is_empty());
+        assert_eq!(completions("/summon PIG", None), ["/summon pig"]);
+        assert_eq!(completions("/clone ", None), ["/clone from"]);
+        assert_eq!(
+            completions("/clone from ", None),
+            [
+                "/clone from drift",
+                "/clone from nether",
+                "/clone from overworld"
+            ]
+        );
+        assert_eq!(
+            completions("/clone 0 0 0 1 1 1 ", None),
+            ["/clone 0 0 0 1 1 1 to"]
+        );
+        assert_eq!(
+            completions("/clone 0 0 0 1 1 1 2 2 2 ", None),
+            [
+                "/clone 0 0 0 1 1 1 2 2 2 filtered",
+                "/clone 0 0 0 1 1 1 2 2 2 masked",
+                "/clone 0 0 0 1 1 1 2 2 2 replace",
+            ]
+        );
+        assert_eq!(
+            completions("/clone 0 0 0 1 1 1 2 2 2 replace ", None),
+            [
+                "/clone 0 0 0 1 1 1 2 2 2 replace force",
+                "/clone 0 0 0 1 1 1 2 2 2 replace move",
+                "/clone 0 0 0 1 1 1 2 2 2 replace normal",
+            ]
+        );
+        assert_eq!(
+            completions("/clone ~ ~ ~ ~ ~ ~ ~ ~ ~ ", None),
+            [
+                "/clone ~ ~ ~ ~ ~ ~ ~ ~ ~ filtered",
+                "/clone ~ ~ ~ ~ ~ ~ ~ ~ ~ masked",
+                "/clone ~ ~ ~ ~ ~ ~ ~ ~ ~ replace",
+            ]
+        );
+        assert!(completions("/clone foo1 bar2 baz3 qux4 a5 b6 c7 d8 e9 ", None).is_empty());
+        assert!(completions("/clone to ", None).is_empty());
+        assert_eq!(
+            completions("/clone 0 0 0 1 1 1 to o", None),
+            ["/clone 0 0 0 1 1 1 to overworld"]
+        );
+        assert_eq!(
+            completions("/achievement grant ", None),
+            ["/achievement grant *"]
+        );
+
+        use bta_assets::paths;
+        if let Some(dir) = paths::current_cache_dir(&paths::version_root())
+            && let Ok(data) = std::fs::read(dir.join(paths::REGISTRY_JSON))
+        {
+            let registry = std::sync::Arc::new(
+                serde_json::from_slice::<bta_core::registry::RegistryBundle>(&data).unwrap(),
+            );
+            let sim = Sim::with_registry(World::new(1, WorldType::Empty), registry).unwrap();
+            let achievements = completions("/achievement grant acquire", Some(&sim));
+            assert_eq!(achievements, ["/achievement grant acquireIron"]);
+            assert!(
+                completions("/achievement grant ", Some(&sim))
+                    .iter()
+                    .any(|line| line == "/achievement grant achievement.acquireIron")
+            );
+            assert_eq!(
+                completions("/biome set minecraft:overworld.p", Some(&sim)),
+                ["/biome set minecraft:overworld.plains"]
+            );
+            assert!(
+                completions("/setblock 0 0 0 block/st", Some(&sim))
+                    .iter()
+                    .any(|line| line == "/setblock 0 0 0 block/stone")
+            );
+            assert!(
+                completions("/clone 0 0 0 1 1 1 2 2 2 filtered block/st", Some(&sim))
+                    .iter()
+                    .any(|line| line == "/clone 0 0 0 1 1 1 2 2 2 filtered block/stone")
+            );
+        }
+    }
 
     // CMD-04 and CMD-07: singleplayer selectors resolve before mutating the world.
     #[test]

@@ -4,6 +4,7 @@ pub(crate) struct Pipelines {
     pub(crate) layout: BindGroupLayout,
     pub(crate) sky: RenderPipeline,
     pub(crate) display: RenderPipeline,
+    pub(crate) photo: RenderPipeline,
     pub(crate) final_color: RenderPipeline,
     pub(crate) sunrise: RenderPipeline,
     pub(crate) celestial: RenderPipeline,
@@ -195,6 +196,10 @@ impl Pipelines {
         let ui_module = crate::shader!(d, "ui");
         let overlay = crate::shader!(d, "overlay");
         let display = crate::shader!(d, "display");
+        let photo = d.create_shader_module(ShaderModuleDescriptor {
+            label: Some("photo"),
+            source: ShaderSource::Wgsl(include_str!("shaders/photo.wgsl").into()),
+        });
         let tri = PrimitiveTopology::TriangleList;
         let vertices = |stride, mode, attributes| {
             Some(VertexBufferLayout {
@@ -236,6 +241,17 @@ impl Pipelines {
                 &display,
                 "display_vs",
                 "display_fs",
+                PipelineSpec {
+                    layout: None,
+                    ..screen
+                },
+                tri,
+                None,
+            ),
+            photo: make(
+                &photo,
+                "photo_vs",
+                "photo_fs",
                 PipelineSpec {
                     layout: None,
                     ..screen

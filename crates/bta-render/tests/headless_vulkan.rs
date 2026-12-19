@@ -1920,3 +1920,344 @@ fn held_map_pages() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
+    let Some(_) = paths::current_cache_dir(&paths::version_root()) else {
+        return Ok(());
+    };
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let cfg = RendererConfig {
+        width: 192,
+        height: 48,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), cfg)?;
+    let mut ui = UiDrawList::new();
+    // Distinct from every sampled icon texel, so a blank icon cannot pass.
+    let background = [36, 54, 78, 255];
+    ui.rect([0., 0., 192., 48.], background);
+    for (i, id) in [520_u16, 521, 524, 631].into_iter().enumerate() {
+        let slot = bta_render::SlotRect {
+            x: 8. + i as f32 * 46.,
+            y: 8.,
+            size: 32.,
+        };
+        assert!(ui.iso_block_model(&assets, id, 0, [255; 4], [255; 4], slot));
+    }
+    renderer.render_frame(&Frame::default(), &ui)?;
+    let (_, _, pixels) = renderer.capture_offscreen_rgba()?;
+    let sample = |x: u32, y: u32| {
+        let i = ((y * 192 + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // Interior RGB from the pinned Java 8.0.1 InvSpriteDumper icons. Each
+    // sample sits inside a 3x3 opaque neighborhood and distinguishes faces,
+    // UV orientation, or the filled brazier bowl.
+    let checks: [(u16, &[(u32, u32, [u8; 3])]); 4] = [
+        (
+            520,
+            &[
+                (16, 6, [110, 110, 110]),
+                (10, 16, [65, 65, 65]),
+                (22, 16, [74, 61, 36]),
+                (24, 20, [57, 46, 27]),
+                (18, 12, [122, 94, 51]),
+            ],
+        ),
+        (
+            521,
+            &[
+                (16, 6, [110, 110, 110]),
+                (10, 16, [65, 65, 65]),
+                (22, 16, [53, 59, 32]),
+                (24, 20, [54, 61, 36]),
+                (16, 24, [51, 37, 21]),
+            ],
+        ),
+        (
+            524,
+            &[
+                (16, 6, [192, 190, 190]),
+                (8, 20, [120, 120, 120]),
+                (10, 16, [37, 37, 37]),
+                (22, 16, [30, 30, 30]),
+                (16, 16, [20, 20, 20]),
+            ],
+        ),
+        (
+            631,
+            &[
+                (16, 22, [80, 80, 80]),
+                (10, 16, [91, 91, 91]),
+                (8, 20, [47, 47, 47]),
+                (24, 20, [33, 33, 33]),
+                (17, 18, [63, 63, 63]),
+            ],
+        ),
+    ];
+    for (i, (id, samples)) in checks.into_iter().enumerate() {
+        let origin_x = 8 + i as u32 * 46;
+        let origin_y = 8;
+        for &(x, y, rgb) in samples {
+            let pixel = sample(origin_x + x, origin_y + y);
+            assert_eq!(
+                &pixel[..3],
+                &rgb,
+                "block {id} GUI icon at ({x},{y}) {pixel:?} != Java {rgb:?}"
+            );
+        }
+        assert_eq!(sample(origin_x, origin_y), background);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn photo_mode_outline2_and_sepia_captures() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (320, 180);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width,
+            height,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(1, WorldType::Flat);
+    world.ensure_chunk(ChunkPos::default())?;
+    let camera = FrameCamera {
+        camera_pos: DVec3::new(8.0, 18.0, 8.0),
+        forward: Vec3::new(0.0, -0.6, -0.8).normalize(),
+        ..Default::default()
+    };
+    renderer.flush_all_meshes(&mut world, camera.camera_pos)?;
+    let mut frame = Frame {
+        camera,
+        world: bta_render::FrameWorld {
+            source: Some(&world),
+            season: bta_world::SeasonState::new(6000),
+            ..Default::default()
+        },
+        effects: bta_render::FrameEffects {
+            photo_ortho: Some(bta_render::OrthoCamera {
+                half_height: 16.0,
+                fog_multiplier: 1.0,
+            }),
+            ..Default::default()
+        },
+    };
+    let mut ui = UiDrawList::new();
+    ui.rect([4.0, 4.0, 12.0, 12.0], [235, 43, 28, 255]);
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    frame.effects.photo_shader = 6;
+    frame.effects.photo_intensity = 1.0;
+    renderer.render_frame(&frame, &ui)?;
+    let outline = renderer.capture_offscreen_rgba()?.2;
+    let mut white = 0usize;
+    let mut dark = 0usize;
+    for px in outline.as_chunks::<4>().0 {
+        if px[0] > 240 && px[1] > 240 && px[2] > 240 {
+            white += 1;
+        }
+        if px[0] < 16 && px[1] < 16 && px[2] < 16 {
+            dark += 1;
+        }
+    }
+    assert!(
+        white > 1_000 && dark > 50,
+        "OUTLINE2 should draw Java's white field with dark edges, white={white} dark={dark}"
+    );
+    frame.effects.photo_shader = 8;
+    renderer.render_frame(&frame, &ui)?;
+    let sepia = renderer.capture_offscreen_rgba()?.2;
+    assert_ne!(baseline, sepia, "SEPIA must change the world image");
+    let mut sepia_r = 0u64;
+    let mut sepia_b = 0u64;
+    for px in sepia.as_chunks::<4>().0 {
+        sepia_r += u64::from(px[0]);
+        sepia_b += u64::from(px[2]);
+    }
+    assert!(sepia_r > sepia_b, "SEPIA should warm the capture");
+    let hud = (8 * width as usize + 8) * 4;
+    assert_eq!(
+        baseline[hud..hud + 4],
+        sepia[hud..hud + 4],
+        "photo shaders run before the HUD"
+    );
+    frame.effects.photo_shader = 0;
+    renderer.render_frame(&frame, &ui)?;
+    let none = renderer.capture_offscreen_rgba()?.2;
+    assert_eq!(baseline, none, "NONE disables the photo pass");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn photo_mode_tiltshift_odd_resolution_keeps_center() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (321, 181);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width,
+            height,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(1, WorldType::Flat);
+    world.ensure_chunk(ChunkPos::default())?;
+    let camera = FrameCamera {
+        camera_pos: DVec3::new(8.0, 18.0, 8.0),
+        forward: Vec3::new(0.0, -0.6, -0.8).normalize(),
+        ..Default::default()
+    };
+    renderer.flush_all_meshes(&mut world, camera.camera_pos)?;
+    let mut frame = Frame {
+        camera,
+        world: bta_render::FrameWorld {
+            source: Some(&world),
+            season: bta_world::SeasonState::new(6000),
+            ..Default::default()
+        },
+        effects: bta_render::FrameEffects {
+            photo_ortho: Some(bta_render::OrthoCamera {
+                half_height: 16.0,
+                fog_multiplier: 1.0,
+            }),
+            ..Default::default()
+        },
+    };
+    let ui = UiDrawList::new();
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    frame.effects.photo_shader = 4;
+    frame.effects.photo_intensity = 1.0;
+    renderer.render_frame(&frame, &ui)?;
+    let tilted = renderer.capture_offscreen_rgba()?.2;
+    let cx = width as usize / 2;
+    let cy = height as usize / 2;
+    let i = (cy * width as usize + cx) * 4;
+    assert_eq!(
+        baseline[i..i + 3],
+        tilted[i..i + 3],
+        "TILTSHIFT radius 0 at the odd-resolution center must keep the source pixel"
+    );
+    assert_ne!(baseline, tilted, "TILTSHIFT must still blur the edges");
+    Ok(())
+}
+
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn vulkan_daylight_arrow_uses_java_light_and_shade() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let table = BlockTable::from_registry(&assets.registry);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width: 320,
+            height: 240,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(0, WorldType::Flat);
+    world.blocks = table;
+    world.ensure_chunk(ChunkPos::default())?;
+    let ground = world.height(8, 8).context("flat grass height")?;
+    let position = DVec3::new(8.5, f64::from(ground), 8.5);
+    // `Entity.calcLightIndex` for a 0.25-tall arrow: feet + bbHeight * 0.66.
+    let light_sample = DVec3::new(position.x, position.y + 0.25 * 0.66, position.z);
+    let sample = bta_world::BlockPos::from_coords(light_sample.to_array());
+    let light = world.entity_light(sample);
+    assert_eq!(
+        light, 0xf0,
+        "daylight arrow sample {sample:?} light {light:#x}"
+    );
+    renderer.flush_all_meshes(&mut world, DVec3::new(8.5, f64::from(ground) + 2.2, 11.5))?;
+    let mut frame = Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(8.5, f64::from(ground) + 1.6, 11.2),
+            forward: Vec3::new(0., -0.45, -1.).normalize(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    frame.world.season.time = 6000;
+    frame.world.source = Some(&world);
+    let ui = UiDrawList::new();
+    renderer.render_frame(&frame, &ui)?;
+    let terrain = renderer.capture_offscreen_rgba()?.2;
+    frame.world.entities = vec![bta_world::entities::EntityRenderState {
+        id: 1,
+        kind: bta_render::EntityAppearance::Arrow {
+            pitch: 0.,
+            shake: 0.,
+        },
+        position,
+        light_sample,
+        yaw: 0.,
+        age_ticks: 0.,
+        limb_swing: 0.,
+        limb_swing_amount: 0.,
+        body_yaw: 0.,
+        head_yaw: 0.,
+        head_pitch: 0.,
+        hurt_ticks: 0,
+        fire_size: None,
+        death_time: 0.,
+        render_radius: 64.,
+        skin_variant: 0,
+        chicken_flap: [0.; 2],
+        fade_alpha: 1.,
+        swelling: 0.,
+        charged: false,
+        nocked: false,
+    }];
+    renderer.render_frame(&frame, &ui)?;
+    let (width, _, drawn) = renderer.capture_offscreen_rgba()?;
+    let mut shaft = Vec::new();
+    for (i, (before, after)) in terrain
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(drawn.as_chunks::<4>().0)
+        .enumerate()
+    {
+        if before == after {
+            continue;
+        }
+        let [r, g, b, _] = *after;
+        // Brown shaft texels, excluding white fletching and grass.
+        if r > g && r > b && r > 40 && g + 15 < r + 40 {
+            shaft.push((i % width as usize, r, g, b));
+        }
+    }
+    assert!(shaft.len() > 20, "arrow shaft pixels {}", shaft.len());
+    let mean_r = shaft.iter().map(|p| f32::from(p.1)).sum::<f32>() / shaft.len() as f32;
+    // Java's shared up-normal keeps a daylight shaft near the bright capture
+    // (~168). Geometric face normals drop it to the dark capture (~89).
+    assert!(
+        mean_r > 130.,
+        "daylight arrow shaft mean R {mean_r:.1} from {} pixels; light {light:#x}",
+        shaft.len()
+    );
+    Ok(())
+}

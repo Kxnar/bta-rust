@@ -202,13 +202,20 @@ impl Entity<WorldEntityKind> {
         }
         self.velocity *= DVec3::new(0.99, 0.95, 0.99);
     }
-    fn cart(&mut self, w: &World, rider: Option<DVec3>, before: &mut [Self], after: &mut [Self]) {
+    fn cart(
+        &mut self,
+        w: &World,
+        rider: Option<DVec3>,
+        before: &mut [Self],
+        after: &mut [Self],
+        smoke: &mut Vec<DVec3>,
+    ) {
         // EntityMinecart.tick restores xo/yo/zo after both motion iterations.
         // Keep begin_tick's snapshot so the cart interpolates with its rider.
         let yaw = self.state.yaw;
         for _ in 0..2 {
             let start = self.state.position;
-            self.cart_iteration(w, rider);
+            let did_furnace_push = self.cart_iteration(w, rider);
             let back = start - self.state.position;
             if back.x.hypot(back.z) > 0.001 {
                 let angle = back.z.atan2(back.x).to_degrees() as f32;
@@ -227,6 +234,25 @@ impl Entity<WorldEntityKind> {
                     self.push_cart(other);
                 }
             }
+            // EntityMinecart.motionIteration burns fuel and emits smoke after
+            // cart collisions, including when Fuel is missing or already zero.
+            if did_furnace_push && self.rng.next_int_bounded(4) == 0 {
+                let fuel = self.cart_fuel().wrapping_sub(1);
+                self.original.insert("Fuel".into(), Tag::Int(fuel));
+                if fuel < 0 {
+                    self.original.remove("PushX");
+                    self.original.remove("PushZ");
+                }
+                smoke.push(self.state.position + DVec3::Y * 0.8);
+            }
+        }
+    }
+
+    fn cart_fuel(&self) -> i32 {
+        match self.original.get("Fuel") {
+            Some(Tag::Int(n)) => *n,
+            Some(Tag::Short(n)) => i32::from(*n),
+            _ => 0,
         }
     }
 
@@ -270,7 +296,7 @@ impl Entity<WorldEntityKind> {
         other.velocity = right.with_y(other.velocity.y);
     }
 
-    fn cart_iteration(&mut self, w: &World, rider: Option<DVec3>) {
+    fn cart_iteration(&mut self, w: &World, rider: Option<DVec3>) -> bool {
         let Some((p, shape)) = rail_at(w, self.state.position) else {
             self.velocity.y -= 0.04;
             self.velocity.x = self.velocity.x.clamp(-0.4, 0.4);
@@ -282,7 +308,7 @@ impl Entity<WorldEntityKind> {
             if !self.grounded {
                 self.velocity *= 0.95;
             }
-            return;
+            return false;
         };
         let id = w.block(p);
         let meta = w.meta(p);
@@ -367,23 +393,11 @@ impl Entity<WorldEntityKind> {
         }
         // RAIL-06: passengers suppress propulsion and fuel use, but the
         // push axis still follows the cart after a segment change.
-        if has_push {
-            if self.velocity.length() > 0.001 {
-                self.original
-                    .insert("PushX".into(), Tag::Double(self.velocity.x));
-                self.original
-                    .insert("PushZ".into(), Tag::Double(self.velocity.z));
-            }
-            if rider.is_none()
-                && self.rng.next_int_bounded(4) == 0
-                && let Some(Tag::Int(fuel)) = self.original.get_mut("Fuel")
-            {
-                *fuel = fuel.saturating_sub(1);
-                if *fuel < 0 {
-                    self.original.remove("PushX");
-                    self.original.remove("PushZ");
-                }
-            }
+        if has_push && self.velocity.length() > 0.001 {
+            self.original
+                .insert("PushX".into(), Tag::Double(self.velocity.x));
+            self.original
+                .insert("PushZ".into(), Tag::Double(self.velocity.z));
         }
         if id == 541 && meta & 8 != 0 {
             let v = self.velocity.length();
@@ -403,6 +417,7 @@ impl Entity<WorldEntityKind> {
                 }
             }
         }
+        has_push && rider.is_none()
     }
 
     fn cart_move(&mut self, w: &World, movement: DVec3) {
@@ -729,7 +744,7 @@ impl Entities {
                             .contains_key(&e.state.id)
                             .then_some(DVec3::ZERO)
                     };
-                    e.cart(w, rider_velocity, before, after)
+                    e.cart(w, rider_velocity, before, after, &mut self.cart_smoke);
                 }
                 WorldEntityKind::Mob(MobSpecies::Pig) if mounted => {
                     seat = Some(pig_seat(e.state.position));
@@ -1199,7 +1214,7 @@ mod damage_tests {
                     DVec3::X * 0.15,
                 );
                 let cart = &mut entities.extra[0];
-                cart.cart(&world, None, &mut [], &mut []);
+                cart.cart(&world, None, &mut [], &mut [], &mut Vec::new());
                 assert!((cart.state.position.x - x).abs() < 1e-7);
                 assert!((cart.velocity.x - speed).abs() < 1e-7);
             }
@@ -1252,7 +1267,7 @@ mod damage_tests {
                     cart.original.insert("Fuel".into(), Tag::Short(1600));
                 }
                 for _ in 0..4 {
-                    cart.cart(&world, None, &mut [], &mut []);
+                    cart.cart(&world, None, &mut [], &mut [], &mut Vec::new());
                 }
                 assert!(cart.state.position.distance(DVec3::new(x, 11.5, z)) < 1e-6);
                 assert!(cart.velocity.distance(DVec3::Z * speed) < 1e-6);
@@ -1282,7 +1297,7 @@ mod damage_tests {
             ] {
                 entities.begin_tick();
                 let cart = &mut entities.extra[0];
-                cart.cart(&world, Some(DVec3::ZERO), &mut [], &mut []);
+                cart.cart(&world, Some(DVec3::ZERO), &mut [], &mut [], &mut Vec::new());
                 for t in [0., 0.25, 0.5, 0.75, 1.] {
                     let pose = cart.vehicle_pose(&world, t).unwrap();
                     assert!(
@@ -1422,6 +1437,121 @@ mod damage_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn minecart_java_motion_fuel_and_smoke() {
+        // Pinned 8.0.1 EntityMinecart traces from a disposable WorldClient.
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        let tick = |world: &World, cart: &mut Entity<WorldEntityKind>| {
+            cart.cart(world, None, &mut [], &mut [], &mut Vec::new());
+        };
+        {
+            let mut world = World::new(1, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            for x in 0..16 {
+                world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
+            }
+            for x in 2..=13 {
+                world.set_block(BlockPos { x, y: 10, z: 8 }, 540, 1);
+            }
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(4.5, 10.5, 8.5),
+                DVec3::X * 0.2,
+            );
+            for (x, xd) in [
+                (4.892, 0.18432),
+                (5.2532672, 0.169869312),
+                (5.58621105152, 0.1565515579392),
+                (5.893052105080832, 0.14427791579676666),
+            ] {
+                tick(&world, &mut entities.extra[0]);
+                let cart = &entities.extra[0];
+                assert!(close(cart.state.position.x, x), "{:?}", cart.state.position);
+                assert!(close(cart.velocity.x, xd), "{}", cart.velocity.x);
+                assert!(close(cart.state.position.y, 10.5));
+            }
+        }
+        {
+            let mut world = World::new(1, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            for x in 0..16 {
+                world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
+            }
+            world.set_block(BlockPos { x: 6, y: 10, z: 8 }, 540, 1);
+            world.set_block(BlockPos { x: 7, y: 10, z: 8 }, 540, 2);
+            world.set_block(BlockPos { x: 8, y: 11, z: 8 }, STONE, 0);
+            world.set_block(BlockPos { x: 8, y: 12, z: 8 }, 540, 1);
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(6.5, 10.5, 8.5),
+                DVec3::X * 0.2,
+            );
+            for (x, y, xd) in [
+                (6.892, 10.5, 0.18432),
+                (7.2416387, 10.7416387, 0.150440017),
+                (7.50624475747, 11.00624475747, 0.11100047182769994),
+                (7.502187490463257, 11.002187490463257, -0.007890625),
+                (7.462811709213257, 10.962811709213257, -0.023909382812499973),
+            ] {
+                tick(&world, &mut entities.extra[0]);
+                let cart = &entities.extra[0];
+                assert!(close(cart.state.position.x, x), "{:?}", cart.state.position);
+                assert!(close(cart.state.position.y, y), "{:?}", cart.state.position);
+                assert!(close(cart.velocity.x, xd), "{}", cart.velocity.x);
+            }
+        }
+        {
+            let mut world = World::new(1, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            for x in 0..16 {
+                world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
+            }
+            for x in 2..=13 {
+                world.set_block(BlockPos { x, y: 10, z: 8 }, 540, 1);
+            }
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(4.5, 10.5, 8.5),
+                DVec3::ZERO,
+            );
+            let cart = &mut entities.extra[0];
+            cart.original.insert("Type".into(), Tag::Int(2));
+            cart.original.insert("PushX".into(), Tag::Double(1.));
+            // Missing Fuel defaults to zero. Seed 12345 burns on iteration six.
+            cart.rng = JavaRandom::new(12345);
+            let mut smoke = Vec::new();
+            for _ in 0..3 {
+                cart.cart(&world, None, &mut [], &mut [], &mut smoke);
+            }
+            assert_eq!(smoke.len(), 1);
+            assert!(smoke[0].distance(DVec3::new(4.926060826175078, 11.3, 8.5)) < 1e-12);
+            assert_eq!(cart.original.get("Fuel"), Some(&Tag::Int(-1)));
+            assert!(!cart.original.contains_key("PushX"));
+            assert!(!cart.original.contains_key("PushZ"));
+            let coast = cart.velocity.x;
+            tick(&world, cart);
+            assert!(cart.velocity.x < coast);
+
+            // Seed zero burns on iteration three, before the second move of tick two.
+            cart.state.position = DVec3::new(4.5, 10.5, 8.5);
+            cart.velocity = DVec3::ZERO;
+            cart.rng = JavaRandom::new(0);
+            cart.original.insert("Fuel".into(), Tag::Int(1200));
+            cart.original.insert("PushX".into(), Tag::Double(1.));
+            smoke.clear();
+            for _ in 0..2 {
+                cart.cart(&world, None, &mut [], &mut [], &mut smoke);
+            }
+            assert_eq!(cart.original.get("Fuel"), Some(&Tag::Int(1199)));
+            assert_eq!(smoke.len(), 1);
+            assert!(smoke[0].distance(DVec3::new(4.6062912, 11.3, 8.5)) < 1e-12);
+            assert!(close(cart.state.position.x, 4.6968316416));
         }
     }
 }

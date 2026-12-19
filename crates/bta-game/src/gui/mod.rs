@@ -361,6 +361,18 @@ impl GuiState {
             .any(|s| matches!(s, Screen::Death | Screen::Loading(_) | Screen::Title))
     }
 
+    /// A new `PlayerLocal` starts with an empty chat log and send history.
+    pub(crate) fn reset_chat_for_session(&mut self) {
+        self.chat.clear_for_session();
+    }
+
+    /// `Minecraft.displayScreen(ScreenMainMenu)` after leaving a world.
+    pub(crate) fn return_to_title(&mut self) {
+        self.reset_chat_for_session();
+        self.stack.clear();
+        self.push(Screen::Title);
+    }
+
     pub(crate) fn push(&mut self, s: Screen) {
         if s == Screen::SoundTest {
             self.sound_test = sound_test::SoundTest::default();
@@ -701,5 +713,48 @@ mod tests {
                 assert!(!gui.sim_paused());
             }
         }
+    }
+
+    fn seed_world_chat(gui: &mut GuiState) {
+        gui.chat.push("Seed: -340815665818151030");
+        gui.chat.push("<Player> hello");
+        gui.chat.history.push("/seed".into());
+        gui.chat.history.push("hello".into());
+        gui.chat.input = "draft".into();
+    }
+
+    #[test]
+    fn return_to_title_clears_previous_world_chat() {
+        let mut gui = GuiState::default();
+        seed_world_chat(&mut gui);
+        gui.push(Screen::Pause);
+        gui.return_to_title();
+        assert_eq!(gui.top(), Some(&Screen::Title));
+        assert!(
+            gui.chat.log.is_empty(),
+            "title screen must drop the previous world's chat log"
+        );
+        assert!(
+            gui.chat.history.is_empty(),
+            "Java recreates PlayerLocal after leaving a world, so send history is empty"
+        );
+        assert!(gui.chat.input.is_empty());
+    }
+
+    #[test]
+    fn reset_chat_for_session_clears_previous_world_chat() {
+        let mut gui = GuiState::default();
+        seed_world_chat(&mut gui);
+        gui.push(Screen::Title);
+        gui.reset_chat_for_session();
+        assert!(
+            gui.chat.log.is_empty(),
+            "a new world session must start with an empty chat log"
+        );
+        assert!(
+            gui.chat.history.is_empty(),
+            "a new world session must start with empty send history"
+        );
+        assert!(gui.chat.input.is_empty());
     }
 }

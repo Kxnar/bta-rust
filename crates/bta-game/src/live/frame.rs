@@ -77,12 +77,14 @@ impl LiveApp {
         self.update_pause_save(now);
         self.update_music(dt);
         self.presence.update(
-            self.launcher
-                .config
-                .option_switch("discord_presence", false),
+            super::presence::AVAILABLE
+                && self
+                    .launcher
+                    .config
+                    .option_switch("discord_presence", false),
             now,
             self.session.as_ref().map(|s| &s.sim),
-            self.gui.sim_paused(),
+            matches!(self.gui.top(), Some(Screen::Pause)),
         );
         self.poll_controllers(now, dt as f32);
         let in_game = self.gui.in_game() && self.session.is_some();
@@ -130,6 +132,9 @@ impl LiveApp {
         let quick_chunks = self.focused && self.held("load_chunks_quickly");
         self.zoom.set_active(zoom_held);
         let zoom = self.zoom;
+        if !self.gui.photo_active() {
+            self.restore_photo_clock();
+        }
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
@@ -142,10 +147,12 @@ impl LiveApp {
         let immersive = self.launcher.config.immersive_mode;
         let photo = self.gui.photo_active();
         let photo_screenshot = photo && std::mem::take(&mut self.gui.photo.screenshot_pending);
-        let photo_season = self
-            .session
-            .as_ref()
-            .and_then(|s| photo.then(|| self.gui.photo.render_season(s.sim.seasons)));
+        let photo_season = self.session.as_ref().and_then(|s| {
+            photo.then(|| {
+                let original = self.gui.photo.original_season.unwrap_or(s.sim.seasons);
+                self.gui.photo.render_season(original)
+            })
+        });
         let photo_camera = photo.then(|| self.gui.photo.camera(alpha as f32));
         let world_overlays = !photo
             && !matches!(
@@ -266,8 +273,8 @@ impl LiveApp {
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
                 .flatten();
-            if let Some(camera) = photo_camera {
-                e.photo_ortho = Some(camera.ortho(h as f32));
+            if photo_camera.is_some() {
+                apply_photo_effects(e, &self.gui.photo, h as f32, alpha as f32);
                 if self.gui.photo.show_player {
                     e.third_person_player = e.preview_player.clone();
                 }
@@ -310,53 +317,66 @@ impl LiveApp {
         let hud_select_down = self.held("hud_select");
         let hud_fast_down = self.held("hud_nudge_fast");
         let description_down = self.held("description");
-        let Some(renderer) = &mut self.renderer else {
-            return Ok(());
+        let actions = {
+            let Some(renderer) = &mut self.renderer else {
+                return Ok(());
+            };
+            renderer.set_font(if self.gui.top() == Some(&Screen::Console) {
+                bta_assets::FontChoice::Monospace
+            } else {
+                self.launcher.config.font_choice()
+            });
+            let icon_world = self.session.as_ref().map(|s| &s.sim.world);
+            let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
+            let measure = |t: &str| renderer.measure_text(t, 1.0);
+            let shift =
+                self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+            let ctrl = self.keys.contains(&KeyCode::ControlLeft)
+                || self.keys.contains(&KeyCode::ControlRight);
+            self.input.shift = shift;
+            self.input.ctrl = ctrl;
+            self.input.alt =
+                self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
+            self.input.space = self.keys.contains(&KeyCode::Space);
+            self.input.description = description_down;
+            self.input.hud_select_down = hud_select_down;
+            self.input.hud_fast_down = hud_fast_down;
+            self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
+            let subtitles = self.audio.subtitles();
+            let mut ctx = GuiContext {
+                config: &mut self.launcher.config,
+                sim: self.session.as_ref().map(|s| &s.sim),
+                third_person: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.fx.camera.is_third_person()),
+                assets: &self.assets,
+                subtitles: &subtitles,
+                controllers: &self.controllers.snapshots,
+                icon: &icon,
+                measure: &measure,
+                info: &self.info,
+                debug: Some(&debug),
+                preparing: self.preparing.is_some(),
+            };
+            if photo {
+                self.gui.photo.advance_camera(now);
+            }
+            self.gui
+                .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx)
         };
-        renderer.set_font(if self.gui.top() == Some(&Screen::Console) {
-            bta_assets::FontChoice::Monospace
-        } else {
-            self.launcher.config.font_choice()
-        });
-        let icon_world = self.session.as_ref().map(|s| &s.sim.world);
-        let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
-        let measure = |t: &str| renderer.measure_text(t, 1.0);
-        let shift =
-            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-        let ctrl =
-            self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
-        self.input.shift = shift;
-        self.input.ctrl = ctrl;
-        self.input.alt =
-            self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
-        self.input.space = self.keys.contains(&KeyCode::Space);
-        self.input.description = description_down;
-        self.input.hud_select_down = hud_select_down;
-        self.input.hud_fast_down = hud_fast_down;
-        self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
-        let subtitles = self.audio.subtitles();
-        let mut ctx = GuiContext {
-            config: &mut self.launcher.config,
-            sim: self.session.as_ref().map(|s| &s.sim),
-            third_person: self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.fx.camera.is_third_person()),
-            assets: &self.assets,
-            subtitles: &subtitles,
-            controllers: &self.controllers.snapshots,
-            icon: &icon,
-            measure: &measure,
-            info: &self.info,
-            debug: Some(&debug),
-            preparing: self.preparing.is_some(),
-        };
+        let photo = self.gui.photo_active();
         if photo {
-            self.gui.photo.advance_camera(now);
+            self.apply_photo_clock();
+        } else {
+            self.restore_photo_clock();
         }
-        let actions = self
-            .gui
-            .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx);
+        let photo_season = self.session.as_ref().and_then(|s| {
+            photo.then(|| {
+                let original = self.gui.photo.original_season.unwrap_or(s.sim.seasons);
+                self.gui.photo.render_season(original)
+            })
+        });
         if self.gui.top().is_some()
             && let Some(window) = &self.window
         {
@@ -396,17 +416,21 @@ impl LiveApp {
         }
         let need_screenshot_sample =
             self.screenshot == Some(super::panorama::Capture::Normal) || photo_screenshot;
-        let sample = match extra {
-            Some(sample) => {
-                if need_screenshot_sample {
-                    self.last_extra = Some(sample.clone());
-                } else {
-                    self.last_extra = None;
-                }
-                sample
-            }
+        let sampled_now = extra.is_some();
+        let mut sample = match extra {
+            Some(sample) => sample,
             None => self.last_extra.clone().unwrap_or_default(),
         };
+        if photo {
+            apply_photo_effects(&mut sample.effects, &self.gui.photo, h as f32, alpha as f32);
+        }
+        if sampled_now {
+            if need_screenshot_sample {
+                self.last_extra = Some(sample.clone());
+            } else {
+                self.last_extra = None;
+            }
+        }
         let mut frame = match &self.session {
             Some(s) => {
                 let mut frame = sample.world_frame(input, &s.sim, self.render_distance, show_hand);
@@ -741,6 +765,17 @@ fn reserve_screenshot(dir: &Path, stamp: &str) -> std::io::Result<(PathBuf, File
     unreachable!("screenshot suffixes exhausted")
 }
 
+fn apply_photo_effects(
+    effects: &mut bta_render::FrameEffects,
+    photo: &crate::gui::photo::PhotoState,
+    viewport_h: f32,
+    partial_tick: f32,
+) {
+    effects.photo_ortho = Some(photo.camera(partial_tick).ortho(viewport_h));
+    effects.photo_shader = photo.shader;
+    effects.photo_intensity = photo.intensity;
+}
+
 fn apply_photo_season(
     frame: &mut bta_render::Frame<'_>,
     sim: &bta_world::Sim,
@@ -749,7 +784,73 @@ fn apply_photo_season(
 ) {
     frame.world.season = season;
     frame.world.atmosphere = Some(sim.atmosphere_at(season, distance));
+    // Photo Mode lightmaps use unsmoothed `World.skyDarken` (`LightmapHelper.generateGrayLightmap`).
+    let sky_darkness = sim.sky_darkness_at(season, 1.);
+    frame.world.lightmap_sky_darkness = Some(sky_darkness);
+    frame.world.smoothed_sky_darkness = Some(f32::from(sky_darkness));
+    frame.world.ambient_light = Some([
+        season.ambient_brightness(frame.world.partial_tick),
+        season.ambient_brightness(1.),
+    ]);
     frame.effects.sky_darkness = Some(sim.sky_darkness_at(season, frame.world.partial_tick));
+}
+
+impl LiveApp {
+    /// `ScreenPhotoMode` writes the preview clock with `setWorldTimeUpdateTicks` +
+    /// `updateSeasonAndLight` so sky, fog and lighting change on the same frame.
+    fn apply_photo_clock(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let preview = write_photo_clock(&mut session.sim, &mut self.gui.photo);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_season(preview);
+        }
+    }
+
+    /// `ScreenPhotoMode.removed`: restore `originalTOD` and refresh season lighting.
+    /// Close and quit save the session without another redraw, so they restore first.
+    pub(super) fn restore_photo_clock(&mut self) {
+        let Some(session) = &mut self.session else {
+            self.gui.photo.original_season = None;
+            return;
+        };
+        let Some(original) = restore_photo_clock_sim(&mut session.sim, &mut self.gui.photo) else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_season(original);
+        }
+    }
+}
+
+/// Writes the Photo Mode preview clock into the live simulation.
+fn write_photo_clock(
+    sim: &mut bta_world::Sim,
+    photo: &mut crate::gui::photo::PhotoState,
+) -> SeasonState {
+    let original = photo.remember_season(sim.seasons);
+    let preview = photo.render_season(original);
+    if sim.seasons != preview {
+        sim.seasons = preview;
+        sim.settle_sky_darkness();
+        sim.settle_fog_brightness();
+    }
+    preview
+}
+
+/// Restores `originalTOD` after Photo Mode preview. Returns the restored season.
+fn restore_photo_clock_sim(
+    sim: &mut bta_world::Sim,
+    photo: &mut crate::gui::photo::PhotoState,
+) -> Option<SeasonState> {
+    let original = photo.original_season.take()?;
+    if sim.seasons != original {
+        sim.seasons = original;
+        sim.settle_sky_darkness();
+        sim.settle_fog_brightness();
+    }
+    Some(original)
 }
 
 /// Per-frame option state: `MIPMAP_LEVELS`/`MIPMAP_TYPE`, and `MOB_VARIANTS`
@@ -854,6 +955,76 @@ mod tests {
             std::fs::remove_file(&second)?;
             assert_eq!(reserve_screenshot(&dir, stamp)?.0, second);
             assert_eq!(std::fs::read(first)?, b"existing photo");
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn photo_effects_follow_live_shader_and_intensity() {
+        let mut photo = crate::gui::photo::PhotoState::default();
+        photo.cycle_shader(false);
+        photo.cycle_shader(false);
+        photo.intensity = 0.4;
+        let mut effects = bta_render::FrameEffects::default();
+        apply_photo_effects(&mut effects, &photo, 720.0, 1.0);
+        assert_eq!(photo.shader_name(), "SILHOUETTE");
+        assert_eq!(effects.photo_shader, photo.shader);
+        assert!((effects.photo_intensity - photo.intensity).abs() < f32::EPSILON);
+        assert!(effects.photo_ortho.is_some());
+        photo.cycle_shader(true);
+        apply_photo_effects(&mut effects, &photo, 720.0, 1.0);
+        assert_eq!(effects.photo_shader, 0, "NONE disables the photo pass");
+    }
+
+    #[test]
+    fn photo_preview_clock_restores_before_save_and_next_session() -> Result<()> {
+        use bta_world::{Sim, World, WorldType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bta-photo-clock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let world = World::create_new(&dir, "PhotoClock", 1, WorldType::Flat)?;
+            let mut sim = Sim::new(world)?;
+            sim.seasons = SeasonState::new(9_000);
+            let original = sim.seasons;
+            let mut photo = crate::gui::photo::PhotoState::default();
+            photo.time = 0.5;
+            photo.start_clock_preview();
+            let preview = write_photo_clock(&mut sim, &mut photo);
+            assert_eq!(preview.time, 12_000);
+            assert_eq!(sim.seasons.time, 12_000);
+            assert_eq!(photo.original_season, Some(original));
+
+            // Immediate close/quit restores before the session is saved.
+            let restored = restore_photo_clock_sim(&mut sim, &mut photo).expect("preview captured");
+            assert_eq!(restored, original);
+            assert_eq!(sim.seasons, original);
+            assert_eq!(photo.original_season, None);
+            sim.save_dirty_chunks()?;
+            drop(sim);
+
+            let reopened = Sim::new(World::open_save_dir(&dir)?)?;
+            assert_eq!(
+                reopened.seasons.time, original.time,
+                "preview time must not leak into the save"
+            );
+
+            // A later session starts from the restored clock, not leftover preview state.
+            let mut next = reopened;
+            let mut next_photo = crate::gui::photo::PhotoState::default();
+            next_photo.time = 0.25;
+            next_photo.start_clock_preview();
+            write_photo_clock(&mut next, &mut next_photo);
+            assert_eq!(next.seasons.time, 6_000);
+            restore_photo_clock_sim(&mut next, &mut next_photo);
+            assert_eq!(next.seasons.time, original.time);
             Ok(())
         })();
         std::fs::remove_dir_all(dir)?;

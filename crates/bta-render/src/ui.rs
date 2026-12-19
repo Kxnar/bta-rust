@@ -590,6 +590,25 @@ impl UiDrawList {
             .iter()
             .find(|m| m.item_id == block_id)
             .and_then(|m| m.gui_transform.as_ref());
+        // Stock piston bases and the inactive brazier need the compiled JSON
+        // model: face UV rotation and the inverted inner cuboid. Other stock
+        // JSON blocks keep the previous cuboid icon path.
+        if matches!(block_id, 520 | 521 | 524 | 631)
+            && let Some(transform) = gui_transform
+            && let Some(model) = assets.visuals.model(vis)
+            && !model.elements.is_empty()
+        {
+            let pose = bta_assets::models::ModelDisplayPos {
+                // DisplayPos stores translations already divided by 16.
+                translation: transform.translation.map(|value| value * 16.),
+                rotation: transform.rotation,
+                scale: transform.scale,
+            };
+            self.draws.push(Draw::PosedBlock(project_block_model(
+                model, pose, top_tint, side_tint, slot,
+            )));
+            return true;
+        }
         let gui_ry = gui_transform.map_or(225.0, |g| g.rotation[1]);
         let slot = if let Some(transform) = gui_transform {
             // The GUI matrix scales X by the slot size and Y by its negative
@@ -1227,6 +1246,86 @@ mod tests {
                     assert!((y - oy - dy).abs() < 1e-5, "GUI translation for {id}");
                 }
             }
+        }
+        {
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            let slot = SlotRect {
+                x: 0.,
+                y: 0.,
+                size: 32.,
+            };
+            let mut stone = UiDrawList::new();
+            assert!(stone.iso_block_model(&assets, 1, 0, [255; 4], [255; 4], slot));
+            assert!(
+                stone.draws.iter().all(|draw| matches!(draw, Draw::Quad(_))),
+                "stock stone keeps the previous cuboid GUI icon path"
+            );
+            let faces = |id| {
+                let mut ui = UiDrawList::new();
+                assert!(ui.iso_block_model(&assets, id, 0, [255; 4], [255; 4], slot));
+                match ui.draws.into_iter().next() {
+                    Some(Draw::PosedBlock(faces)) => faces,
+                    other => panic!("block {id} GUI icon was {other:?}"),
+                }
+            };
+            for id in [520_u16, 521, 524] {
+                let model = assets
+                    .visuals
+                    .model(assets.visuals.get(usize::from(id), 0))
+                    .unwrap();
+                assert_eq!(model.elements.len(), 1, "piston {id} inventory model");
+                let rotations: Vec<_> = model.elements[0]
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(dir, face)| face.map(|face| (dir, face.rotation, face.layer)))
+                    .collect();
+                assert!(
+                    rotations.iter().any(|&(dir, rot, _)| dir == 5 && rot == 90)
+                        && rotations
+                            .iter()
+                            .any(|&(dir, rot, _)| dir == 4 && rot == 270)
+                        && rotations
+                            .iter()
+                            .any(|&(dir, rot, _)| dir == 0 && rot == 180),
+                    "piston {id} keeps Java face rotations: {rotations:?}"
+                );
+                let sprites = faces(id);
+                assert_eq!(sprites.len(), 3, "piston {id} shows three GUI faces");
+                let east = model.elements[0].faces[5].unwrap();
+                assert!(
+                    sprites.iter().any(|sprite| {
+                        sprite.kind == 18 && sprite.layer == u32::from(east.layer)
+                    }),
+                    "piston {id} applies the east-face 90° UV rotation"
+                );
+            }
+            let brazier = assets.visuals.model(assets.visuals.get(631, 0)).unwrap();
+            assert_eq!(brazier.elements.len(), 2);
+            assert!(brazier.elements[1].from[0] > brazier.elements[1].to[0]);
+            let sprites = faces(631);
+            assert!(
+                sprites.len() > 3,
+                "brazier GUI icon keeps the open bowl faces, got {}",
+                sprites.len()
+            );
+            let inner_layers: Vec<_> = brazier.elements[1]
+                .faces
+                .iter()
+                .flatten()
+                .map(|face| u32::from(face.layer))
+                .collect();
+            assert!(
+                sprites
+                    .iter()
+                    .any(|sprite| inner_layers.contains(&sprite.layer)),
+                "brazier GUI icon draws the inverted inner cuboid"
+            );
         }
     }
 }

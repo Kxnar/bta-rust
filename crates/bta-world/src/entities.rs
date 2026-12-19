@@ -382,6 +382,8 @@ pub struct Entities {
     deer: BTreeMap<u64, extended::DeerBrain>,
     /// Hurt and death sounds made since `begin_tick`.
     pub(crate) sounds: Vec<EntitySound>,
+    /// Furnace-cart `largesmoke` positions from this tick's motion iterations.
+    pub(crate) cart_smoke: Vec<DVec3>,
 }
 impl Entities {
     #[cfg(test)]
@@ -479,6 +481,7 @@ impl Entities {
     }
     pub(crate) fn begin_tick(&mut self) {
         self.sounds.clear();
+        self.cart_smoke.clear();
         self.collected.clear();
         for e in &mut self.list {
             e.push.begin_tick();

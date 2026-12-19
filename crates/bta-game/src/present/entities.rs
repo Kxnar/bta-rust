@@ -1,7 +1,7 @@
 //! NBT-driven appearances for extended world entities and the mounted camera offset.
 
 use bta_core::nbt::{Compound, NbtTag as Tag};
-use bta_render::EntityAppearance;
+use bta_render::{ArmorMaterial, EntityAppearance};
 use bta_world::{
     Sim,
     entities::{EntityRenderState, MobSpecies, VehiclePose, WorldEntityKind, WorldEntityRef},
@@ -64,6 +64,40 @@ fn wolf_tamed(d: &Compound) -> bool {
     flag(d, "BtaRustTamed")
         || d.get("Owner").is_some()
         || (d.contains_key("OwnerUUID_msb") && d.contains_key("OwnerUUID_lsb"))
+}
+
+/// `MobRendererWolf` layer 1 material from saved `Armor`.
+///
+/// Matches `MobWolf.readAdditionalSaveData`: a current body-armor stack, a
+/// legacy player chestplate, or a legacy `minecraft:<material>` string.
+/// Item namespaces are the same ones [`super::effects::armor_material`] maps.
+fn wolf_armor(d: &Compound) -> Option<ArmorMaterial> {
+    match d.get("Armor")? {
+        Tag::String(name) => Some(match name.to_ascii_lowercase().as_str() {
+            "minecraft:cloth" => ArmorMaterial::Leather,
+            "minecraft:chain" => ArmorMaterial::Chain,
+            "minecraft:iron" => ArmorMaterial::Iron,
+            "minecraft:gold" => ArmorMaterial::Gold,
+            "minecraft:diamond" => ArmorMaterial::Diamond,
+            "minecraft:steel" => ArmorMaterial::Steel,
+            _ => return None,
+        }),
+        tag @ Tag::Compound(_) => {
+            if tag.get_byte("Count").is_none_or(|count| count <= 0) {
+                return None;
+            }
+            Some(match tag.get_short("id")? as u16 {
+                16556 | 16427 => ArmorMaterial::Leather,
+                16557 | 16431 => ArmorMaterial::Chain,
+                16558 | 16435 => ArmorMaterial::Iron,
+                16560 | 16443 => ArmorMaterial::Gold,
+                16559 | 16439 => ArmorMaterial::Diamond,
+                16561 | 16490 => ArmorMaterial::Steel,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// `MobWolf.getTailRotation`.
@@ -149,6 +183,7 @@ pub(crate) fn appearance(
                 sitting: flag(d, "Sitting"),
                 shake: e.wolf_shake,
                 tail_angle: wolf_tail(d, e.health.unwrap_or(8)),
+                armor: wolf_armor(d),
             },
             MobSpecies::FireflyCluster => EntityAppearance::FireflyCluster {
                 count: int(d, "FireflyCount")
@@ -287,6 +322,7 @@ mod tests {
                 WorldEntityKind::Snowball,
                 WorldEntityKind::Egg,
                 WorldEntityKind::Pebble,
+                WorldEntityKind::Cannonball,
                 WorldEntityKind::PrimedTnt,
                 WorldEntityKind::Painting,
             ];
@@ -306,6 +342,10 @@ mod tests {
             assert!(has(|k| matches!(
                 k,
                 EntityAppearance::Projectile { item: FIREBALL, .. }
+            )));
+            assert!(has(|k| matches!(
+                k,
+                EntityAppearance::Cannonball { bouncy: false }
             )));
             assert!(has(|k| matches!(k, EntityAppearance::Boat { .. })));
         }
@@ -362,6 +402,73 @@ mod tests {
                 "BtaRustTamed".to_string(),
                 Tag::Byte(1)
             )])));
+        }
+        {
+            let stack = |id: i16| {
+                Tag::Compound(Compound::from_iter([
+                    ("id".into(), Tag::Short(id)),
+                    ("Count".into(), Tag::Byte(1)),
+                    ("Damage".into(), Tag::Short(0)),
+                ]))
+            };
+            for (id, material, legacy) in [
+                (16556, ArmorMaterial::Leather, "minecraft:cloth"),
+                (16557, ArmorMaterial::Chain, "minecraft:chain"),
+                (16558, ArmorMaterial::Iron, "minecraft:iron"),
+                (16559, ArmorMaterial::Diamond, "minecraft:diamond"),
+                (16560, ArmorMaterial::Gold, "minecraft:gold"),
+                (16561, ArmorMaterial::Steel, "minecraft:steel"),
+                (16427, ArmorMaterial::Leather, "minecraft:cloth"),
+                (16435, ArmorMaterial::Iron, "minecraft:iron"),
+            ] {
+                let mut d = Compound::from_iter([
+                    ("BtaRustTamed".into(), Tag::Byte(1)),
+                    ("Armor".into(), stack(id)),
+                ]);
+                assert_eq!(wolf_armor(&d), Some(material), "armor id {id}");
+                d.insert("Armor".into(), Tag::String(legacy.into()));
+                assert_eq!(wolf_armor(&d), Some(material), "legacy {legacy}");
+            }
+            assert_eq!(
+                wolf_armor(&Compound::from_iter([(
+                    "Armor".into(),
+                    Tag::String("minecraft:cloth".into())
+                )])),
+                Some(ArmorMaterial::Leather)
+            );
+            assert_eq!(
+                wolf_armor(&Compound::from_iter([(
+                    "Armor".into(),
+                    Tag::String(String::new())
+                )])),
+                None
+            );
+            assert_eq!(wolf_armor(&Compound::new()), None);
+
+            let mut s = sim();
+            let kind = WorldEntityKind::Mob(MobSpecies::Wolf);
+            s.entities
+                .spawn_extended(kind, DVec3::new(4.5, 12.0, 4.5), DVec3::ZERO);
+            let mut entity = s.extended_entities().find(|e| e.pose.kind == kind).unwrap();
+            entity.data.insert("BtaRustTamed".into(), Tag::Byte(1));
+            entity.data.insert("Armor".into(), stack(16558));
+            let entity_ref = WorldEntityRef {
+                wolf_shake: entity.wolf_shake,
+                slime_squish: 0.,
+                pose: entity.pose.clone(),
+                velocity: entity.velocity,
+                health: entity.health,
+                fuse: entity.fuse,
+                data: &entity.data,
+            };
+            assert!(matches!(
+                appearance(&entity_ref, None, 0., DVec3::ZERO),
+                Some(EntityAppearance::Wolf {
+                    tamed: true,
+                    armor: Some(ArmorMaterial::Iron),
+                    ..
+                })
+            ));
         }
     }
 }

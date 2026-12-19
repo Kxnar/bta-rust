@@ -2653,6 +2653,65 @@ fn wiki_statue_item_variants_and_pose_cycle() {
 }
 
 #[test]
+fn statue_pose_change_plays_java_scrape_cue() {
+    let (mut sim, base) = fixture();
+    let top = base.offset(Direction::Up);
+    let floor = base.offset(Direction::Down);
+    sim.world.set_block(floor, STONE, 0);
+    sim.player.position = DVec3::new(4.5, 15., 4.5);
+    sim.world.blocks.palette.extend([1010, 1011]);
+    sim.inventory.slots[0] = Some(ItemStack::new(16543, 1));
+    use_on(&mut sim, floor, Direction::Up);
+    sim.inventory.slots[0] = None;
+
+    let pose_click = |sim: &mut Sim, crouched: bool| {
+        sim.player.crouched = crouched;
+        let mut events = Vec::new();
+        assert!(sim.use_block(
+            RaycastHit {
+                pos: top,
+                face: Direction::North,
+                distance: 2.5,
+            },
+            &mut events,
+        ));
+        let cues: Vec<_> = events
+            .iter()
+            .filter_map(|event| match *event {
+                SimEvent::WorldSound {
+                    key,
+                    at,
+                    volume,
+                    pitch,
+                } => Some((key, at, volume, pitch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        cues[0]
+    };
+
+    let (key, at, volume, pitch) = pose_click(&mut sim, false);
+    assert_eq!(key, "tile.scrape");
+    assert_eq!(at, DVec3::new(8.5, 15.5, 8.5));
+    assert_eq!(volume, 1.0);
+    assert!((0.15..0.85).contains(&pitch), "{pitch}");
+    assert!(matches!(
+        sim.world.container(base),
+        Some(Container::Statue { pose: 1, .. })
+    ));
+
+    let (key, _, volume, pitch) = pose_click(&mut sim, true);
+    assert_eq!(key, "tile.scrape");
+    assert_eq!(volume, 0.7);
+    assert!((0.2..0.6).contains(&pitch), "{pitch}");
+    assert!(matches!(
+        sim.world.container(base),
+        Some(Container::Statue { pose: 2, .. })
+    ));
+}
+
+#[test]
 fn fire_striker_wear_requires_successful_ignition() {
     for (id, durability) in [(16387, 192), (16529, 4608)] {
         let (mut sim, pos) = fixture();

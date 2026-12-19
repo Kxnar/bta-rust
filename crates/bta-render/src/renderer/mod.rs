@@ -168,6 +168,17 @@ fn renderer_scale_filter_and_entity_outlines() {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct PhotoUniforms {
+    shader: u32,
+    intensity: f32,
+    srgb: u32,
+    linear_depth: u32,
+    window: [f32; 2],
+    pad2: [f32; 2],
+}
+
 #[derive(Default)]
 struct DisplayTransition {
     tick: Option<u64>,
@@ -497,9 +508,11 @@ pub struct BtaRenderer {
     hiz_settled: bool,
     hiz_bootstrap: bool,
     display_target: Option<(TextureView, BindGroup, TextureView)>,
+    photo_bind: Option<BindGroup>,
     final_color_target: Option<(TextureView, BindGroup)>,
     display_transition: DisplayTransition,
     globals: Buffer,
+    photo_uniforms: Buffer,
     records: Stream,
     bind: BindGroup,
     arena_generation: u64,
@@ -579,6 +592,12 @@ impl BtaRenderer {
             size_of::<Globals>() as u64,
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
+        let photo_uniforms = gpu::buffer(
+            d,
+            "photo mode uniforms",
+            size_of::<PhotoUniforms>() as u64,
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        );
         let records = Stream::new(d, "section records", BufferUsages::STORAGE);
         let models = crate::entities_gpu::Models::new(d, &gpu.queue, &assets.entity_geo, &skins);
         let bind = pipes.bind(
@@ -626,9 +645,11 @@ impl BtaRenderer {
             hiz_settled: false,
             hiz_bootstrap: true,
             display_target: None,
+            photo_bind: None,
             final_color_target: None,
             display_transition: DisplayTransition::default(),
             globals,
+            photo_uniforms,
             records,
             bind,
             arena_generation: 0,
@@ -703,6 +724,7 @@ impl BtaRenderer {
         }
         if cfg.render_scale != self.config.render_scale {
             self.display_target = None;
+            self.photo_bind = None;
             self.depth_gen = self.depth_gen.wrapping_add(1);
             self.hiz_settled = false;
             self.hiz_bootstrap = true;
@@ -751,6 +773,7 @@ impl BtaRenderer {
             self.hiz_settled = false;
             self.hiz_bootstrap = true;
             self.display_target = None;
+            self.photo_bind = None;
             self.final_color_target = None;
         }
     }
@@ -968,7 +991,11 @@ impl BtaRenderer {
         let scaled_width = ((width as f32 * scale) as u32).max(1);
         let scaled_height = ((height as f32 * scale) as u32).max(1);
         let scaled = (width, height) != (scaled_width, scaled_height);
-        let post = if (env.needs_world_post() || scaled) && !covered {
+        let photo_fx = effects.photo_ortho.is_some() && effects.photo_shader != 0;
+        let post = if ((env.needs_world_post() || scaled) && !covered) || (photo_fx && !covered) {
+            if self.display_target.is_none() {
+                self.photo_bind = None;
+            }
             let depth_gen = &mut self.depth_gen;
             self.display_target.get_or_insert_with(|| {
                 *depth_gen = depth_gen.wrapping_add(1);
@@ -1012,6 +1039,39 @@ impl BtaRenderer {
                 });
                 (view, bind, depth)
             });
+            if photo_fx {
+                let (view, _, depth) = self.display_target.as_ref().unwrap();
+                self.photo_bind.get_or_insert_with(|| {
+                    d.create_bind_group(&BindGroupDescriptor {
+                        label: Some("photo mode post"),
+                        layout: &self.pipes.photo.get_bind_group_layout(0),
+                        entries: &[
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: self.photo_uniforms.as_entire_binding(),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::TextureView(view),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::TextureView(depth),
+                            },
+                            BindGroupEntry {
+                                binding: 3,
+                                resource: BindingResource::Sampler(
+                                    if linear_display_filter(self.config.render_scale) {
+                                        &self.atlas.linear
+                                    } else {
+                                        &self.atlas.nearest
+                                    },
+                                ),
+                            },
+                        ],
+                    })
+                });
+            }
             self.display_target.as_ref()
         } else {
             None
@@ -1070,6 +1130,20 @@ impl BtaRenderer {
             .filter(|_| needs_final_color);
         let game_view = final_color.map_or(&view, |(color, _)| color);
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&env.globals));
+        if photo_fx {
+            q.write_buffer(
+                &self.photo_uniforms,
+                0,
+                bytemuck::bytes_of(&PhotoUniforms {
+                    shader: u32::from(effects.photo_shader),
+                    intensity: effects.photo_intensity,
+                    srgb: u32::from(g.format().is_srgb()),
+                    linear_depth: u32::from(linear_display_filter(self.config.render_scale)),
+                    window: [width as f32, height as f32],
+                    pad2: [0.; 2],
+                }),
+            );
+        }
         self.sprites.clear();
         if !covered {
             Self::screen_overlays(&mut self.sprites, &ctx, &sample_light);
@@ -1269,7 +1343,7 @@ impl BtaRenderer {
         }
         let culler = self.culler.as_ref().filter(|_| use_gpu_cull);
         let mut enc = d.create_command_encoder(&Default::default());
-        let need_post_depth = post.is_some() && env.needs_world_depth();
+        let need_post_depth = post.is_some() && (env.needs_world_depth() || photo_fx);
         let scene_target = post.map_or(game_view, |p| &p.0);
         if let Some(culler) = culler.filter(|_| use_hiz && !hiz_settled) {
             // Exact 2-phase same-frame Hi-Z occlusion culling: zero 1-frame lag/popping.
@@ -1310,8 +1384,13 @@ impl BtaRenderer {
                     false,
                     "BTA world post-processing and HUD",
                 );
-                pass.set_pipeline(&self.pipes.display);
-                pass.set_bind_group(0, bind, &[]);
+                if photo_fx {
+                    pass.set_pipeline(&self.pipes.photo);
+                    pass.set_bind_group(0, self.photo_bind.as_ref().unwrap(), &[]);
+                } else {
+                    pass.set_pipeline(&self.pipes.display);
+                    pass.set_bind_group(0, bind, &[]);
+                }
                 pass.draw(0..3, 0..1);
                 pass.set_bind_group(0, &self.bind, &[]);
             }
@@ -1353,8 +1432,13 @@ impl BtaRenderer {
                     false,
                     "BTA world post-processing and HUD",
                 );
-                pass.set_pipeline(&self.pipes.display);
-                pass.set_bind_group(0, bind, &[]);
+                if photo_fx {
+                    pass.set_pipeline(&self.pipes.photo);
+                    pass.set_bind_group(0, self.photo_bind.as_ref().unwrap(), &[]);
+                } else {
+                    pass.set_pipeline(&self.pipes.display);
+                    pass.set_bind_group(0, bind, &[]);
+                }
                 pass.draw(0..3, 0..1);
                 pass.set_bind_group(0, &self.bind, &[]);
             }

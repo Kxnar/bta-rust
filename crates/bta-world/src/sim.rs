@@ -159,6 +159,8 @@ pub struct Sim {
     pub mining: Option<Mining>,
     attack_was_held: bool,
     creative_attack_repeat: u8,
+    /// `PlayerController.swingCooldown`: ticks before an unforced swing.
+    swing_cooldown: u8,
     pub item_clumping: bool,
     pub placement_mode: PlacementMode,
     pub placement_rotation: Option<[f32; 2]>,
@@ -347,6 +349,7 @@ impl Sim {
             registry,
             mining: None,
             creative_attack_repeat: 0,
+            swing_cooldown: 0,
             attack_was_held: false,
             item_clumping: true,
             placement_mode: PlacementMode::Default,
@@ -510,6 +513,14 @@ impl Sim {
             cloud_offset: self.clouds.offset(),
             cloud_height: kind.cloud_height(),
         }
+    }
+    /// `PlayerController.swingItem`.
+    fn swing_item(&mut self, force: bool) {
+        if self.swing_cooldown != 0 && !force {
+            return;
+        }
+        self.player.swing_arm();
+        self.swing_cooldown = 5;
     }
     fn command(&mut self, cmd: InputCommand) -> io::Result<()> {
         if self.player.dead && !matches!(cmd, InputCommand::Respawn | InputCommand::SetTime(_)) {
@@ -1129,7 +1140,9 @@ impl Sim {
         if !defer_rider_tick {
             self.tick_player_body(&input, dwarf, old, &mut events);
         }
-        // BTA repeats a held creative click at ticksPerSecond / 5.
+        // `PlayerController.tick` decrements the swing cooldown first.
+        self.swing_cooldown = self.swing_cooldown.saturating_sub(1);
+        // BTA repeats a held click at ticksPerSecond / 5.
         let creative_click = input
             .attack_click
             .map_or(self.creative_attack_repeat == 0, |click| {
@@ -1138,16 +1151,15 @@ impl Sim {
         let opening_hit = input.attack_held && !self.attack_was_held;
         if !input.attack_suppressed {
             self.attack_was_held = input.attack_held;
-            self.creative_attack_repeat =
-                if self.player.creative() && input.attack_held && self.screen.is_none() {
-                    if creative_click {
-                        3
-                    } else {
-                        self.creative_attack_repeat - 1
-                    }
+            self.creative_attack_repeat = if input.attack_held && self.screen.is_none() {
+                if creative_click {
+                    3
                 } else {
-                    0
-                };
+                    self.creative_attack_repeat.saturating_sub(1)
+                }
+            } else {
+                0
+            };
         }
         let (hit, actor) = clicked.unwrap_or_else(|| {
             let hit = self.target();
@@ -1167,6 +1179,18 @@ impl Sim {
             && self.screen.is_none()
             && input.attack_held
         {
+            // `Minecraft.clickMouse` force-swings on a tile, and on an entity or
+            // miss when Auto Hit is on. Windowed input encodes Auto Hit as
+            // `AttackClick::Any`; tests that omit `attack_click` keep the default.
+            let auto_hit = input
+                .attack_click
+                .is_none_or(|click| click == AttackClick::Any);
+            if creative_click
+                && self.player.held_object.is_none()
+                && ((hit.is_some() && actor.is_none()) || auto_hit)
+            {
+                self.swing_item(true);
+            }
             if let Some((id, kind)) = actor {
                 self.mining = None;
                 self.destroy_delay = self.destroy_delay.saturating_sub(1);
@@ -1183,10 +1207,15 @@ impl Sim {
                     if creative_click {
                         self.mine(hit, opening_hit, &mut events);
                     }
-                } else if self.destroy_delay > 0 {
-                    self.destroy_delay -= 1;
                 } else {
-                    self.mine(hit, opening_hit, &mut events);
+                    // `continueDestroyBlock` attempts `swingItem(false)` before
+                    // the destroy-delay countdown.
+                    self.swing_item(false);
+                    if self.destroy_delay > 0 {
+                        self.destroy_delay -= 1;
+                    } else {
+                        self.mine(hit, opening_hit, &mut events);
+                    }
                 }
             } else if hit.is_none() {
                 self.mining = None;
@@ -1203,7 +1232,14 @@ impl Sim {
             && !self.player.sleeping
             && self.screen.is_none()
             && input.use_pressed
-            && !actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
+            && !actor.is_some_and(|(id, kind)| {
+                // `Player.useCurrentItemOnEntity` swings after a successful interact or item use.
+                let used = self.use_actor(id, kind);
+                if used {
+                    self.player.swing_arm();
+                }
+                used
+            })
         {
             let held_before = self.inventory.held();
             let events_before = events.len();
@@ -1362,6 +1398,10 @@ impl Sim {
             self.player.velocity,
             &mut events,
         );
+        for i in 0..self.entities.cart_smoke.len() {
+            self.particle(ParticleKind::LargeSmoke, self.entities.cart_smoke[i]);
+        }
+        self.entities.cart_smoke.clear();
         if let Some(id) = sneaking_cart
             && self.mounted == Some(id)
             && self.player.crouched
@@ -1373,6 +1413,8 @@ impl Sim {
         } else if defer_rider_tick {
             self.tick_player_body(&input, dwarf, old, &mut events);
         }
+        // Clicks and mining swing before `Player.updateAI`, matching `runTick`.
+        self.player.advance_swing();
         if let Some((seat, rotation)) = rider_pose.filter(|_| self.mounted.is_some()) {
             // Entity.rideTick accumulates turns across ticks and applies up to ten degrees.
             self.rider_yaw_delta =

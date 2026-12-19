@@ -198,6 +198,91 @@ fn mob_labels_shearing_dyeing_and_taming() {
         assert_eq!(data(&mut s, id, "Armor"), None);
         assert_eq!(drops(&s), vec![ItemStack::new(16558, 1)]);
     }
+    {
+        // Issue 38: `Player.useCurrentItemOnEntity` swings on sit/stand; rejected
+        // interacts do not. Failed interacts still fall through to `Item.onUse`.
+        let setup = |tamed: bool, owner: Option<u128>, sitting: i8| {
+            let mut s = Sim::new(flat()).unwrap();
+            s.player.position = DVec3::new(3.5, 7., 3.5);
+            s.player.yaw = 0.;
+            s.player.pitch = 20.;
+            let at = s.player.eye() + s.player.look() * 2. - DVec3::Y * 0.4;
+            let (wolf, _) = mob(&mut s, MobSpecies::Wolf, at);
+            let d = s.entities.data_mut(wolf).unwrap();
+            if tamed {
+                if let Some(uuid) = owner {
+                    d.insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
+                    d.insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
+                } else {
+                    d.insert("BtaRustTamed".into(), Tag::Byte(1));
+                }
+                d.insert("Sitting".into(), Tag::Byte(sitting));
+            }
+            assert_eq!(
+                s.hovered_entity(s.target(), 1.).map(|t| t.0),
+                Some(wolf),
+                "wolf must be under the crosshair"
+            );
+            (s, wolf)
+        };
+        let click = InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        };
+        let idle = InputFrame::default();
+        let swung = |s: &mut Sim| {
+            // Use swings after `Player.tick`, so progress appears on the second idle tick.
+            s.step(idle.clone()).unwrap();
+            s.step(idle.clone()).unwrap();
+            s.player.swing_progress > 0.
+        };
+        let settle = |s: &mut Sim| {
+            for _ in 0..10 {
+                s.step(idle.clone()).unwrap();
+            }
+            assert_eq!(s.player.swing_progress, 0.);
+        };
+
+        let (mut s, wolf) = setup(true, None, 0);
+        s.step(click.clone()).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), Some(Tag::Byte(1)));
+        assert!(swung(&mut s), "expected arm swing on sit");
+        settle(&mut s);
+        s.step(click.clone()).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), Some(Tag::Byte(0)));
+        assert!(swung(&mut s), "expected arm swing on stand");
+
+        let (mut s, wolf) = setup(true, Some(0x1234_5678_9abc_def0), 1);
+        s.step(click.clone()).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), Some(Tag::Byte(1)));
+        assert!(!swung(&mut s), "expected no swing on rejected unowned wolf");
+
+        let (mut s, wolf) = setup(false, None, 0);
+        s.step(click.clone()).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), None);
+        assert!(!swung(&mut s), "expected no swing on rejected wild wolf");
+
+        let (mut s, wolf) = setup(true, Some(0x1234_5678_9abc_def0), 1);
+        s.inventory.slots[0] = Some(ItemStack::new(DIRT, 1));
+        s.step(click.clone()).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), Some(Tag::Byte(1)));
+        assert_eq!(s.inventory.held(), Some(ItemStack::new(DIRT, 1)));
+        assert!(
+            !swung(&mut s),
+            "expected no swing when wolf rejects and held item does nothing"
+        );
+
+        let (mut s, wolf) = setup(false, None, 0);
+        s.player.health = 10;
+        s.inventory.slots[0] = Some(ItemStack::new(FOOD_PORKCHOP_RAW, 1));
+        s.step(click).unwrap();
+        assert_eq!(data(&mut s, wolf, "Sitting"), None);
+        assert!(s.inventory.held().is_none());
+        assert!(
+            !swung(&mut s),
+            "expected no swing when rejected wolf falls through to eating"
+        );
+    }
 }
 
 // ANIMAL-06: jars capture butterflies and take fireflies from a cluster.

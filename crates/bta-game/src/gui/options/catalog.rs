@@ -862,6 +862,29 @@ fn from_step(pos: f32, n: u32) -> u32 {
     (pos.clamp(0.0, 1.0) * (n.max(2) - 1) as f32).round() as u32
 }
 
+/// `OptionGuiScale` slider value: Auto (`0`), then `max-1` ..= `1`.
+pub(super) fn gui_scale_from_slider(v: f32, gui_max: u32) -> u32 {
+    let n = gui_max.max(1);
+    let idx = from_step(v, n).min(n - 1);
+    if idx == 0 { 0 } else { n - idx }
+}
+
+/// Knob position and label for a `GUI_SCALE` setting.
+pub(super) fn gui_scale_widget(scale: u32, gui_max: u32) -> Widget {
+    let n = gui_max.max(1);
+    let label = if scale == 0 {
+        "Auto".to_string()
+    } else {
+        format!("{}x", scale.min(n))
+    };
+    let idx = if scale == 0 {
+        0
+    } else {
+        n.saturating_sub(scale)
+    };
+    Widget::Slider(step(idx, n), label)
+}
+
 impl Opt {
     pub(crate) fn label(self) -> String {
         match self {
@@ -948,21 +971,7 @@ impl Opt {
             Opt::EasyBridge => Widget::Switch(c.easy_bridge),
             Opt::EasyBridgeOutline => Widget::Switch(c.easy_bridge_outline),
             Opt::ViewBobbing => Widget::Switch(c.view_bobbing),
-            Opt::GuiScale => {
-                // OptionGuiScale: Auto, then max-1 .. 1.
-                let n = gui_max.max(1);
-                let label = if c.gui_scale == 0 {
-                    "Auto".to_string()
-                } else {
-                    format!("{}x", c.gui_scale.min(n))
-                };
-                let idx = if c.gui_scale == 0 {
-                    0
-                } else {
-                    n.saturating_sub(c.gui_scale)
-                };
-                Widget::Slider(step(idx, n), label)
-            }
+            Opt::GuiScale => gui_scale_widget(c.gui_scale, gui_max),
             Opt::ItemClumping => Widget::Switch(c.item_clumping),
             Opt::MasterVolume => Widget::Slider(c.master_volume, pct(c.master_volume)),
             Opt::Music => Widget::Slider(c.music_volume, pct(c.music_volume)),
@@ -1128,11 +1137,7 @@ impl Opt {
             Opt::Fov => c.fov = (30.0 + f64::from(v) * 100.0).trunc().clamp(30.0, 130.0) as f32,
             Opt::PlacementMode => c.placement_mode = from_step(v, 3) as u8,
             Opt::Difficulty => c.difficulty = from_step(v, 4) as u8,
-            Opt::GuiScale => {
-                let n = gui_max.max(1);
-                let idx = from_step(v, n).min(n - 1);
-                c.gui_scale = if idx == 0 { 0 } else { n - idx };
-            }
+            Opt::GuiScale => c.gui_scale = gui_scale_from_slider(v, gui_max),
             Opt::MasterVolume => c.master_volume = (v * 100.0).round() / 100.0,
             Opt::Music => c.music_volume = (v * 100.0).round() / 100.0,
             Opt::Gamma => c.gamma = (v * 200.0).round() / 200.0,
@@ -1412,6 +1417,10 @@ mod tests {
             let ui = &rows[1].1;
             assert_eq!(ui.len(), 13);
             assert_eq!(ui[5].label(), "Chat Visibility");
+            assert_eq!(
+                rows[2].1.iter().map(|o| o.label()).collect::<Vec<_>>(),
+                ["Enable Item Clumping", "Autosave"]
+            );
             let (padding, font) = (ui[2], ui[4]);
             let mut config = GameConfig::default();
             assert_eq!(

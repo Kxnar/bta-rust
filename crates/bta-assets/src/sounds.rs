@@ -180,7 +180,10 @@ impl SoundIndex {
         if rel.contains("..") {
             return None;
         }
-        self.roots.iter().map(|r| r.join(rel)).find(|p| p.is_file())
+        self.roots.iter().map(|r| r.join(rel)).find(|p| {
+            p.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
     }
 }
 
@@ -219,5 +222,35 @@ mod tests {
         let r = idx.resolve_event("mob.player.death");
         assert_eq!((r.len(), r[0].name.as_str()), (1, "mob/player/hurt.ogg"));
         assert!(idx.resolve_event("nope").is_empty());
+    }
+
+    #[test]
+    fn find_file_skips_empty_placeholders() {
+        let dir = std::env::temp_dir().join(format!(
+            "bta-sounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let empty_root = dir.join("empty");
+        let real_root = dir.join("real");
+        std::fs::create_dir_all(empty_root.join("tile")).unwrap();
+        std::fs::create_dir_all(real_root.join("tile")).unwrap();
+        std::fs::write(empty_root.join("tile/scrape.ogg"), []).unwrap();
+        std::fs::write(real_root.join("tile/scrape.ogg"), b"OggSreal").unwrap();
+        let mut idx = SoundIndex {
+            roots: vec![empty_root, real_root.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            idx.find_file("tile/scrape.ogg").as_deref(),
+            Some(real_root.join("tile/scrape.ogg").as_path())
+        );
+        idx.roots = vec![dir.join("empty")];
+        assert!(idx.find_file("tile/scrape.ogg").is_none());
+        assert!(idx.find_file("tile/missing.ogg").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

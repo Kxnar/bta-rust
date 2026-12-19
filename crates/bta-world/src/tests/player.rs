@@ -362,6 +362,7 @@ fn player_combat_food_equipment_and_modes() {
             (s.player.swing_progress, s.player.equip_progress),
             (0., 0.4)
         );
+        // One click starts `Player.swingItem`; `updateAI` then walks 0..7/8.
         for i in 1..=8 {
             s.step(Default::default()).unwrap();
             assert_eq!(s.player.swing_progress, (i % 8) as f32 / 8.);
@@ -852,4 +853,63 @@ fn wiki_different_foods_heal_concurrently() {
     }
     // Both cherry points and the apple's first point have arrived.
     assert_eq!((sim.player.health, sim.player.queued_healing()), (8, 3));
+}
+
+#[test]
+fn spectator_and_creative_keep_full_air_while_submerged() {
+    // Mob.trySuffocate drains air only when alive, the head is under water or
+    // acid, and !canBreatheUnderwater(). Player.canBreatheUnderwater is
+    // gamemode.hasInvulnerablePlayer(), true for Creative and Spectator.
+    let mut world = flat();
+    for x in 3..=5 {
+        for z in 3..=5 {
+            for y in 7..=10 {
+                world.set_block(p(x, y, z), FLUID_WATER_STILL, 0);
+            }
+        }
+    }
+    let spawn = DVec3::new(4.5, 7., 4.5);
+    let submerged_tick = |player: &mut Player| {
+        player.position = spawn;
+        player.velocity = DVec3::ZERO;
+        player.tick(&world, &Default::default());
+        assert!(player.head_in_water_or_acid(&world));
+    };
+
+    for mode in [Gamemode::Spectator, Gamemode::Creative] {
+        let mut player = Player::new(spawn);
+        player.gamemode = mode;
+        for _ in 0..400 {
+            submerged_tick(&mut player);
+        }
+        assert_eq!(
+            (player.air_supply, player.health),
+            (300, 20),
+            "{mode:?} must keep full air and take no drown damage"
+        );
+
+        player.gamemode = Gamemode::Survival;
+        for _ in 0..319 {
+            submerged_tick(&mut player);
+        }
+        assert_eq!(
+            (player.air_supply, player.health),
+            (-19, 20),
+            "{mode:?} switch to Survival underwater starts a fresh drain"
+        );
+        submerged_tick(&mut player);
+        assert_eq!(
+            (player.air_supply, player.health),
+            (0, 18),
+            "{mode:?} switch to Survival first drown damage at 320 ticks"
+        );
+    }
+
+    let mut survival = Player::new(spawn);
+    for _ in 0..319 {
+        submerged_tick(&mut survival);
+    }
+    assert_eq!((survival.air_supply, survival.health), (-19, 20));
+    submerged_tick(&mut survival);
+    assert_eq!((survival.air_supply, survival.health), (0, 18));
 }

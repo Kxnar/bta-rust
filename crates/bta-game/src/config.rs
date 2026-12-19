@@ -913,7 +913,7 @@ pub(crate) fn copy_world_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read-only discovery of worlds inside Prism instances (`instances/*/{.minecraft,minecraft}/saves`).
+/// Read-only discovery of worlds inside BTA Prism instances (`instances/*/{.minecraft,minecraft}/saves`).
 pub(crate) fn discover_prism_worlds(prism_root: Option<&Path>) -> Vec<PrismWorldSummary> {
     let Some(root) = prism_root
         .map(Path::to_owned)
@@ -930,6 +930,9 @@ pub(crate) fn discover_prism_worlds(prism_root: Option<&Path>) -> Vec<PrismWorld
         .collect();
     instances.sort_by_key(|e| e.file_name());
     for inst in instances {
+        if !bta_prepare::discovery::is_bta_instance(&inst.path()) {
+            continue;
+        }
         let instance = inst.file_name().to_string_lossy().into_owned();
         for game_dir in ["minecraft", ".minecraft"] {
             let saves = inst.path().join(game_dir).join("saves");
@@ -1155,15 +1158,53 @@ pub(crate) mod tests {
 
             // A fake Prism instance holding one world.
             let prism = dir.path().join("prism");
-            let source = prism.join("instances/bta.v8.0.1.mmc/minecraft/saves/New World");
+            let bta_inst = prism.join("instances/bta.v8.0.1.mmc");
+            fs::create_dir_all(bta_inst.join("jarmods")).unwrap();
+            fs::write(bta_inst.join("jarmods/bta.jar"), b"x").unwrap();
+            fs::write(
+                bta_inst.join("mmc-pack.json"),
+                br#"{"components":[{"uid":"custom.jarmod.bta"}]}"#,
+            )
+            .unwrap();
+            let source = bta_inst.join("minecraft/saves/New World");
             World::create_new(&source, "New World", 7, WorldType::OverworldDefault).unwrap();
             fs::write(source.join("session.lock"), b"lock").unwrap();
             let before = fs::read(source.join("level.dat")).unwrap();
 
+            let fabric = prism.join("instances/BTA-Legacy");
+            fs::create_dir_all(fabric.join("patches")).unwrap();
+            fs::write(
+                fabric.join("mmc-pack.json"),
+                br#"{"components":[{"uid":"custom.jarmod.bta"}]}"#,
+            )
+            .unwrap();
+            fs::write(fabric.join("patches/custom.jarmod.bta.json"), b"{}").unwrap();
+            World::create_new(
+                fabric.join("minecraft/saves/Legacy World"),
+                "Legacy World",
+                8,
+                WorldType::OverworldDefault,
+            )
+            .unwrap();
+
+            let vanilla = prism.join("instances/Re-Console/minecraft/saves/Vanilla World");
+            World::create_new(&vanilla, "Vanilla World", 9, WorldType::OverworldDefault).unwrap();
+            fs::write(
+                prism.join("instances/Re-Console/mmc-pack.json"),
+                br#"{"components":[{"uid":"net.minecraft","version":"26.1.2"}]}"#,
+            )
+            .unwrap();
+
             let discovered = discover_prism_worlds(Some(&prism));
-            assert_eq!(discovered.len(), 1);
-            assert_eq!(discovered[0].reference(), "bta.v8.0.1.mmc/New World");
-            assert_eq!(discovered[0].summary.as_ref().unwrap().seed, 7);
+            let refs: Vec<_> = discovered
+                .iter()
+                .map(PrismWorldSummary::reference)
+                .collect();
+            assert_eq!(
+                refs,
+                ["BTA-Legacy/Legacy World", "bta.v8.0.1.mmc/New World"]
+            );
+            assert_eq!(discovered[1].summary.as_ref().unwrap().seed, 7);
             let world = find_prism_world(&discovered, "bta.v8.0.1.mmc/New World").unwrap();
             assert!(find_prism_world(&discovered, "other/New World").is_err());
 

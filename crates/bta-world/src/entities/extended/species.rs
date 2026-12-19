@@ -235,6 +235,7 @@ impl Entities {
                 | WorldEntityKind::FlamingArrow
                 | WorldEntityKind::GoldenArrow
                 | WorldEntityKind::PurpleArrow
+                | WorldEntityKind::Cannonball
         ) {
             e.init_arrow_rotation();
         }

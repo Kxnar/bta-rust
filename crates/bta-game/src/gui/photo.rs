@@ -28,6 +28,8 @@ pub(crate) struct PhotoState {
     pub(crate) show_player: bool,
     pub(crate) screenshot_pending: bool,
     preview_clock: bool,
+    /// World time captured when Photo Mode opened (`ScreenPhotoMode.originalTOD`).
+    pub(crate) original_season: Option<SeasonState>,
     goal: PhotoCamera,
     current: PhotoCamera,
     previous: PhotoCamera,
@@ -91,6 +93,7 @@ impl Default for PhotoState {
             show_player: true,
             screenshot_pending: false,
             preview_clock: false,
+            original_season: None,
             goal: camera,
             current: camera,
             previous: camera,
@@ -213,7 +216,17 @@ impl PhotoState {
         (self.time > 0.0).then_some((24000.0 * f64::from(self.time)) as i64)
     }
 
+    pub(crate) fn remember_season(&mut self, original: SeasonState) -> SeasonState {
+        *self.original_season.get_or_insert(original)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_clock_preview(&mut self) {
+        self.preview_clock = true;
+    }
+
     pub(crate) fn render_season(&self, original: SeasonState) -> SeasonState {
+        let original = self.original_season.unwrap_or(original);
         if !self.preview_clock {
             return original;
         }
@@ -483,6 +496,20 @@ mod tests {
             p.season = 0;
             assert_eq!(p.render_season(original).time, 9_014);
             assert_eq!(PhotoState::default().render_season(original), original);
+            p.remember_season(original);
+            p.time = 0.25;
+            assert_eq!(p.render_season(SeasonState::new(0)).time, 6_014);
+        }
+        {
+            let mut p = PhotoState::default();
+            p.cycle_shader(false);
+            p.cycle_shader(false);
+            p.intensity = 0.4;
+            assert_eq!(p.shader_name(), "SILHOUETTE");
+            assert_eq!(p.shader, 2);
+            assert!((p.intensity - 0.4).abs() < f32::EPSILON);
+            p.cycle_shader(true);
+            assert_eq!(p.shader, 0, "NONE disables the photo pass");
         }
         {
             use std::time::Duration;

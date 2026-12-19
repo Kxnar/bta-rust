@@ -291,12 +291,14 @@ pub enum EntityAppearance {
     Snowman,
     Deer,
     /// `tail_angle` in radians (`MobWolf.getTailRotation`).
+    /// `armor` is `MobRendererWolf` layer 1 (`geometry.wolf` inflation 0.5).
     Wolf {
         tamed: bool,
         angry: bool,
         sitting: bool,
         tail_angle: f32,
         shake: Option<bta_world::entities::WolfShakePose>,
+        armor: Option<ArmorMaterial>,
     },
     /// A firefly cluster; `count` glowing points around the position.
     FireflyCluster {
@@ -348,7 +350,7 @@ pub enum EntityAppearance {
         scale: f32,
         wing_phase: f32,
     },
-    /// 3D hand-cannon cannonball (normal dark iron or bouncy purple).
+    /// Hand-cannon cannonball. Both variants use `minecraft:cannonball`.
     Cannonball {
         bouncy: bool,
     },
@@ -530,6 +532,10 @@ pub struct FrameEffects {
     pub fancy_sign_outlines: bool,
     /// Active orthographic camera for `ScreenPhotoMode`.
     pub photo_ortho: Option<OrthoCamera>,
+    /// `PhotoModeRenderer` shader index (`0` = NONE, `1..=10` = the Java photo passes).
+    pub photo_shader: u8,
+    /// `ScreenPhotoMode.intensityValue`, passed as the photo `intensity` uniform.
+    pub photo_intensity: f32,
     /// Rainbow opacity `0..=1` when a rainbow is visible after rain.
     pub rainbow_alpha: f32,
     /// The local player's `Player.PlayerConfig` (Options → Player).
@@ -690,6 +696,8 @@ impl Default for FrameEffects {
             outline_visibility: 0.25,
             fancy_sign_outlines: true,
             photo_ortho: None,
+            photo_shader: 0,
+            photo_intensity: 1.0,
             rainbow_alpha: 0.0,
             player_skin: PlayerSkin::default(),
             debug_lines: Vec::new(),

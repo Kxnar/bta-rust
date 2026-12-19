@@ -343,7 +343,7 @@ pub struct ItemModelBinding {
 pub struct GuiModelTransform {
     pub translation: [f32; 3],
     pub rotation: [f32; 3],
-    pub(crate) scale: [f32; 3],
+    pub scale: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

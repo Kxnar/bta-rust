@@ -120,6 +120,20 @@ pub(crate) const GUIDE_TABS: [(&str, &str, u32, u32); 8] = [
     ("Mobs", "minecraft:item/bone", 6723115, 12753692),
 ];
 const PAGE_H: f32 = 220.0;
+/// `ScreenGuidebook$Tab.WIDTH` / `HEIGHT`.
+const TAB_W: f32 = 36.0;
+const TAB_H: f32 = 24.0;
+
+/// Java `ScreenGuidebook$Tab`: fixed inclusive `36x24` at `bookX-36`. Draw x is
+/// `x` when `active || mouseOver`, otherwise `x+16`. Returns `(draw_x, hovered)`.
+fn ribbon_layout(book_x: f32, tab_y: f32, mouse: [f32; 2], active: bool) -> (f32, bool) {
+    let tab_x = book_x - TAB_W;
+    let hovered = mouse[0] >= tab_x
+        && mouse[0] <= tab_x + TAB_W
+        && mouse[1] >= tab_y
+        && mouse[1] <= tab_y + TAB_H;
+    (tab_x + if active || hovered { 0.0 } else { 16.0 }, hovered)
+}
 
 fn ns_item(ctx: &GuiContext<'_>, ns: &str) -> Option<u16> {
     let reg = &ctx.assets.registry;
@@ -148,9 +162,10 @@ impl GuiState {
         }
     }
 
-    /// `ScreenGuidebook$Tab`: eight `36x24` ribbons at `bookX - 36, bookY + 7 + 26 i`
-    /// (the selected one sticks out 16 px further), tinted with the bytecode color
-    /// pairs, each with its section icon. Returns a clicked ribbon.
+    /// `ScreenGuidebook$Tab`: eight `36x24` ribbons at `bookX - 36, bookY + 7 + 26 i`.
+    /// `render` draws at `x+16` unless `mouseOver || active`, then uses `x`. Hover,
+    /// tooltip and click all use the fixed tab box, including the retracted 16 px.
+    /// Returns a clicked ribbon.
     fn guide_ribbons(
         &mut self,
         ui: &mut Ui<'_>,
@@ -170,19 +185,18 @@ impl GuiState {
             let selected = view.spread(first) == self.guide.spread;
             let y = book_y + 7.0 + 26.0 * row as f32;
             row += 1;
-            let x = book_x - 36.0 + if selected { 0.0 } else { 16.0 };
+            let (x, hovered) = ribbon_layout(book_x, y, ui.mouse, selected);
             let fill_r = [x, y, 98.0, 24.0];
             if super::sheets::atlas().is_some() {
                 ui.sheet_tinted("guidebook", [158.0, 0.0, 98.0, 24.0], fill_r, rgb(*fill));
                 ui.sheet_tinted("guidebook", [158.0, 24.0, 98.0, 24.0], fill_r, rgb(*line));
             } else {
-                ui.fill([x, y, 36.0, 24.0], rgb(*fill));
+                ui.fill([x, y, TAB_W, TAB_H], rgb(*fill));
             }
             if let Some(id) = ns_item(ctx, icon) {
                 draw_item_icon(ui, ctx, ItemStack::new(id, 1), x + 15.0, y + 4.0, 16.0);
             }
-            let hit = [x, y, book_x - x, 24.0];
-            if ui.hovered(hit) {
+            if hovered {
                 tip = Some(
                     ctx.assets
                         .lang
@@ -492,6 +506,7 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::UiInput;
     /// AUDIO-29: `random.page` plays once per tick, only when the left page changed.
     #[test]
     fn guidebook_lookup_history_and_page_sound() {
@@ -533,5 +548,123 @@ mod tests {
             g.history(true);
             assert_eq!(g.spread, 4);
         }
+    }
+
+    /// ScreenGuidebook$Tab layout: inclusive 36x24 at bookX-36, offset 0 if active
+    /// or hovered else 16. Cover bookX=241, index tab y=163.
+    #[test]
+    fn guidebook_tab_ribbon_layout() {
+        let book_x = 241.0;
+        let y = 163.0;
+        assert_eq!(
+            ribbon_layout(book_x, y, [0.0, 0.0], false),
+            (221.0, false),
+            "idle inactive tab stays retracted"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [0.0, 0.0], true),
+            (205.0, false),
+            "active tab stays extended"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [230.0, 175.0], false),
+            (205.0, true),
+            "hovering the visible face extends the tab"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [210.0, 175.0], false),
+            (205.0, true),
+            "hovering the retracted 16 px gap extends the tab"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [205.0, 163.0], false),
+            (205.0, true),
+            "inclusive top-left is mouseOver"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [241.0, 187.0], false),
+            (205.0, true),
+            "inclusive bottom-right is mouseOver"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [204.0, 175.0], false),
+            (221.0, false),
+            "x=bookX-37 is outside"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [242.0, 175.0], false),
+            (221.0, false),
+            "x=bookX+1 is outside"
+        );
+        assert_eq!(
+            ribbon_layout(book_x, y, [210.0, 188.0], false),
+            (221.0, false),
+            "y=tabY+25 is outside"
+        );
+    }
+
+    /// Asset-backed hover tooltip and click on the same Java tab box.
+    #[test]
+    fn guidebook_tab_tooltip_and_click() {
+        let Some(mut assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        crate::gui::sheets::install(&mut assets).unwrap();
+        let mut config = crate::config::GameConfig {
+            gui_scale: 1,
+            ..Default::default()
+        };
+        let mut ctx = GuiContext {
+            config: &mut config,
+            sim: None,
+            third_person: false,
+            assets: &assets,
+            subtitles: &[],
+            controllers: &[],
+            icon: &|_, _| 0,
+            measure: &|s| s.len() as f32 * 6.,
+            info: &crate::gui::SystemInfo::default(),
+            debug: None,
+            preparing: false,
+        };
+        let mut gui = GuiState::default();
+        gui.open_guidebook_cover();
+        let draw =
+            |gui: &mut GuiState, ctx: &mut GuiContext<'_>, mouse: [f32; 2], pressed: bool| {
+                let mut list = bta_render::UiDrawList::new();
+                let input = UiInput {
+                    mouse,
+                    pressed,
+                    down: pressed,
+                    ..Default::default()
+                };
+                gui.draw(&mut list, 640.0, 480.0, &input, ctx);
+                list
+            };
+        let hover_gap = draw(&mut gui, &mut ctx, [210.0, 175.0], false);
+        assert_eq!(gui.guide.spread, 0, "hover does not change section");
+        assert!(
+            format!("{hover_gap:?}").contains(assets.lang.translate("guidebook.section.index")),
+            "hovering the 16 px gap still shows the index tooltip"
+        );
+        draw(&mut gui, &mut ctx, [204.0, 175.0], true);
+        assert_eq!(gui.guide.spread, 0, "x=bookX-37 is outside mouseOver");
+        draw(&mut gui, &mut ctx, [242.0, 175.0], true);
+        assert_eq!(gui.guide.spread, 0, "x=bookX+1 is outside mouseOver");
+        draw(&mut gui, &mut ctx, [210.0, 188.0], true);
+        assert_eq!(gui.guide.spread, 0, "y=tabY+25 is outside mouseOver");
+        draw(&mut gui, &mut ctx, [205.0, 163.0], true);
+        assert_eq!(
+            gui.guide.spread, 1,
+            "inclusive top-left of the 36x24 tab is clickable"
+        );
+        gui.open_guidebook_cover();
+        draw(&mut gui, &mut ctx, [241.0, 187.0], true);
+        assert_eq!(
+            gui.guide.spread, 1,
+            "inclusive bottom-right of the 36x24 tab is clickable"
+        );
     }
 }

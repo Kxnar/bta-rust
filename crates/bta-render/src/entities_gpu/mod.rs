@@ -71,6 +71,7 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("statue_netherrack", "entity/statue/netherrack.png"),
     ("statue_gloomstone", "entity/statue/gloomstone.png"),
     ("arrows", "entity/arrows.png"),
+    ("cannonball", "entity/cannonball.png"),
     ("armor_quiver", "armor/quiver.png"),
     ("armor_quiver_golden", "armor/quiver_golden.png"),
     ("armor_skates", "armor/skates.png"),
@@ -98,6 +99,12 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     // player renderer. No cape layer is built when the source is absent.
     ("player_cape", "entity/char/cape.png"),
     ("creeper_charged", "armor/power.png"),
+    ("wolf_armor_cloth", "armor/wolf/cloth.png"),
+    ("wolf_armor_chain", "armor/wolf/chain.png"),
+    ("wolf_armor_iron", "armor/wolf/iron.png"),
+    ("wolf_armor_gold", "armor/wolf/gold.png"),
+    ("wolf_armor_diamond", "armor/wolf/diamond.png"),
+    ("wolf_armor_steel", "armor/wolf/steel.png"),
 ];
 
 /// Mob skins with extra `variants.json` textures: mesh/skin key, texture folder below
@@ -339,6 +346,20 @@ fn armor_key(m: ArmorMaterial, piece: &str) -> String {
     format!("armor.{}.{piece}", m.texture_stem())
 }
 
+fn wolf_armor_mesh(m: ArmorMaterial) -> Option<&'static str> {
+    Some(match m {
+        ArmorMaterial::Leather => "wolf.armor.cloth",
+        ArmorMaterial::Chain => "wolf.armor.chain",
+        ArmorMaterial::Iron => "wolf.armor.iron",
+        ArmorMaterial::Gold => "wolf.armor.gold",
+        ArmorMaterial::Diamond => "wolf.armor.diamond",
+        ArmorMaterial::Steel => "wolf.armor.steel",
+        ArmorMaterial::Quiver | ArmorMaterial::GoldenQuiver | ArmorMaterial::IceSkates => {
+            return None;
+        }
+    })
+}
+
 pub(crate) struct Models {
     sheep_colors: [[u8; 4]; 16],
     meshes: BTreeMap<String, (Range<u32>, &'static str)>,
@@ -498,6 +519,7 @@ impl Models {
                 sitting,
                 tail_angle,
                 shake,
+                armor,
             } => {
                 let name = if *angry {
                     "wolf.angry"
@@ -506,15 +528,15 @@ impl Models {
                 } else {
                     "wolf"
                 };
-                simple(
-                    self,
-                    name,
-                    AnimKind::Wolf {
-                        sitting: *sitting,
-                        tail: *tail_angle,
-                        shake: *shake,
-                    },
-                );
+                let kind = AnimKind::Wolf {
+                    sitting: *sitting,
+                    tail: *tail_angle,
+                    shake: *shake,
+                };
+                simple(self, name, kind);
+                if let Some(mesh) = armor.and_then(wolf_armor_mesh) {
+                    simple(self, mesh, kind);
+                }
             }
             EntityAppearance::Boat { pose } => {
                 let root = vehicle_root(pose) * VEHICLE_MODEL;
@@ -547,6 +569,16 @@ impl Models {
                 let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
                 self.butterfly(skin, root, flap, light);
             }
+            EntityAppearance::Cannonball { .. } => {
+                // EntityRendererCannonball: translate, rotateY(yaw), then
+                // scale(0.062539086, 0.062539086, -0.062539086). Bouncy uses
+                // the same renderer through ProjectileCannonball.
+                const SCALE: f32 = 0.062539086;
+                let root = Mat4::from_translation(p)
+                    * Mat4::from_rotation_y(e.yaw.to_radians())
+                    * Mat4::from_scale(Vec3::new(SCALE, SCALE, -SCALE));
+                self.pose(ctx, "cannonball", root, None, material);
+            }
             EntityAppearance::Arrow { pitch, shake } => {
                 let shake = (shake - ctx.frame.world.partial_tick).max(0.);
                 let wobble = -(shake * 3.).sin() * shake;
@@ -567,8 +599,7 @@ impl Models {
             | EntityAppearance::PrimedTnt { .. }
             | EntityAppearance::Projectile { .. }
             | EntityAppearance::Painting { .. }
-            | EntityAppearance::FishingBobber { .. }
-            | EntityAppearance::Cannonball { .. } => {}
+            | EntityAppearance::FishingBobber { .. } => {}
         }
     }
     fn butterfly(&mut self, skin: usize, root: Mat4, flap: f32, light: u8) {
@@ -765,17 +796,16 @@ impl Models {
             && world.carried.is_none()
         {
             let light = sample_light(camera.camera_pos.as_vec3());
-            // `drawFirstPersonHand`: the drawn arm's sleeve follows its toggle; a
-            // left-handed player sees the left arm (the mirrored right-arm mesh).
+            // `drawFirstPersonHand`: hide the unused arm and draw the remaining
+            // one. Left-handed play mirrors the right-hand pose (`s * m * s`)
+            // and renders `leftArm`; the inner X scale maps that mesh onto the
+            // rest pose the first-person transform is authored for.
             let skin = effects.player_skin;
-            let sleeve = if skin.left_handed {
-                skin.sleeve_left
-            } else {
-                skin.sleeve_right
-            };
+            let sleeve = empty_hand_sleeve_bone(skin.left_handed);
+            let sleeve_on = skin.bone_visible(sleeve);
             self.pose_masked(
                 ctx,
-                "player.base.steve.arms",
+                empty_hand_arm_mesh(skin.left_handed),
                 crate::overlay::hand_pose(world, true, skin.left_handed),
                 None,
                 PoseMaterial {
@@ -785,7 +815,7 @@ impl Models {
                     overlay: [0; 4],
                     group: Group::Hand,
                 },
-                &|b| b != "rightSleeve" || sleeve,
+                &|b| b != sleeve || sleeve_on,
             );
         }
         let default_player = PlayerModel::default();
@@ -885,6 +915,25 @@ fn sign_model_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     sign_root(base, wall, rotation) * Mat4::from_scale(Vec3::new(1., 1., -1.))
 }
 
+/// Empty-hand mesh: Java `drawFirstPersonHand` hides `rightArm` when left-handed
+/// and `leftArm` otherwise. The baked meshes keep only the drawn arm.
+fn empty_hand_arm_mesh(left_handed: bool) -> &'static str {
+    if left_handed {
+        "map.left_arm"
+    } else {
+        "player.base.steve.arms"
+    }
+}
+
+/// Sleeve bone on the empty-hand mesh selected by [`empty_hand_arm_mesh`].
+fn empty_hand_sleeve_bone(left_handed: bool) -> &'static str {
+    if left_handed {
+        "leftSleeve"
+    } else {
+        "rightSleeve"
+    }
+}
+
 /// Model transform of a sign board (`TileEntityRendererSign`), in 1/16 block units.
 pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     let yaw = if wall {
@@ -903,4 +952,32 @@ pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
         m *= Mat4::from_translation(Vec3::new(0., 0., -11. / 24.));
     }
     m * Mat4::from_scale(Vec3::splat(2. / 3. / 16.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::PlayerSkin;
+
+    #[test]
+    fn empty_hand_selects_java_arm_bones_and_sleeve() {
+        assert_eq!(empty_hand_arm_mesh(false), "player.base.steve.arms");
+        assert_eq!(empty_hand_arm_mesh(true), "map.left_arm");
+        assert_eq!(empty_hand_sleeve_bone(false), "rightSleeve");
+        assert_eq!(empty_hand_sleeve_bone(true), "leftSleeve");
+
+        let mut skin = PlayerSkin {
+            left_handed: true,
+            sleeve_left: false,
+            sleeve_right: true,
+            ..Default::default()
+        };
+        let sleeve = empty_hand_sleeve_bone(skin.left_handed);
+        assert_eq!(sleeve, "leftSleeve");
+        assert!(!skin.bone_visible(sleeve));
+        skin.sleeve_left = true;
+        skin.sleeve_right = false;
+        assert!(skin.bone_visible(empty_hand_sleeve_bone(true)));
+        assert!(!skin.bone_visible(empty_hand_sleeve_bone(false)));
+    }
 }

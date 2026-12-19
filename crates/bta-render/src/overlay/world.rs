@@ -147,7 +147,8 @@ pub(super) fn shadows(
             EntityAppearance::Boat { .. } | EntityAppearance::Minecart { .. } => 0.5,
             EntityAppearance::Arrow { .. }
             | EntityAppearance::Painting { .. }
-            | EntityAppearance::Projectile { .. } => 0.,
+            | EntityAppearance::Projectile { .. }
+            | EntityAppearance::Cannonball { .. } => 0.,
             EntityAppearance::FireflyCluster { .. } => 0.,
             _ => 0.5,
         };
@@ -355,41 +356,30 @@ pub(super) fn push_solid_box(
     }
 }
 
-pub(super) fn bobbers_and_cannonballs(
+pub(super) fn bobbers(
     out: &mut Vec<OverlayVertex>,
     ctx: &FrameCtx<'_>,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
     for e in &ctx.frame.world.entities {
         let p = e.position.as_vec3();
-        match e.kind {
-            EntityAppearance::FishingBobber { .. } => {
-                let lit = sample_light(p);
-                // Classic red-top / white-bottom fishing bobber.
-                push_solid_box(
-                    out,
-                    p + Vec3::Y * 0.06,
-                    Vec3::splat(0.06),
-                    [210, 40, 40, 255],
-                    lit,
-                );
-                push_solid_box(
-                    out,
-                    p - Vec3::Y * 0.06,
-                    Vec3::splat(0.06),
-                    [235, 235, 235, 255],
-                    lit,
-                );
-            }
-            EntityAppearance::Cannonball { bouncy } => {
-                let col = if bouncy {
-                    [130, 55, 165, 255]
-                } else {
-                    [48, 48, 52, 255]
-                };
-                push_solid_box(out, p, Vec3::splat(0.18), col, sample_light(p));
-            }
-            _ => {}
+        if let EntityAppearance::FishingBobber { .. } = e.kind {
+            let lit = sample_light(p);
+            // Classic red-top / white-bottom fishing bobber.
+            push_solid_box(
+                out,
+                p + Vec3::Y * 0.06,
+                Vec3::splat(0.06),
+                [210, 40, 40, 255],
+                lit,
+            );
+            push_solid_box(
+                out,
+                p - Vec3::Y * 0.06,
+                Vec3::splat(0.06),
+                [235, 235, 235, 255],
+                lit,
+            );
         }
     }
 }

@@ -1319,6 +1319,15 @@ mod tests {
             tip.system_time = TOOLTIP_DISPLAY;
             let sys = tip.update(pick(5, 1), 0.1, false).unwrap();
             assert_eq!((sys.text.as_str(), sys.bullet), ("Fullbright: ON", false));
+            // Creative Ctrl+wheel uses the same system tooltip for flight speed.
+            tip.system = Some(("Flight Speed: 104%".into(), [255; 3]));
+            tip.system_time = TOOLTIP_DISPLAY;
+            let flight = tip.update(pick(5, 1), 0.1, false).unwrap();
+            assert_eq!(flight.text, "Flight Speed: 104%");
+            tip.system = Some(("Flight Speed: OFF".into(), [255; 3]));
+            tip.system_time = TOOLTIP_DISPLAY;
+            let off = tip.update(pick(5, 1), 0.1, false).unwrap();
+            assert_eq!(off.text, "Flight Speed: OFF");
             let back = tip.update(pick(5, 2), 0.0, false).unwrap();
             assert_eq!(back.text, "Pickaxe");
         }
