@@ -1920,3 +1920,49 @@ fn held_map_pages() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
+    let Some(_) = paths::current_cache_dir(&paths::version_root()) else {
+        return Ok(());
+    };
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let cfg = RendererConfig {
+        width: 192,
+        height: 48,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), cfg)?;
+    let mut ui = UiDrawList::new();
+    ui.rect([0., 0., 192., 48.], [0, 0, 0, 255]);
+    for (i, id) in [520_u16, 521, 524, 631].into_iter().enumerate() {
+        let slot = bta_render::SlotRect {
+            x: 8. + i as f32 * 46.,
+            y: 8.,
+            size: 32.,
+        };
+        assert!(ui.iso_block_model(&assets, id, 0, [255; 4], [255; 4], slot));
+    }
+    renderer.render_frame(&Frame::default(), &ui)?;
+    let (_, _, pixels) = renderer.capture_offscreen_rgba()?;
+    let sample = |x: u32, y: u32| {
+        let i = ((y * 192 + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    for (i, id) in [520_u16, 521, 524, 631].into_iter().enumerate() {
+        let opaque = (0..32)
+            .flat_map(|dy| (0..32).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| sample(8 + i as u32 * 46 + dx, 8 + dy)[3] > 200)
+            .count();
+        assert!(opaque > 200, "block {id} GUI icon coverage {opaque}");
+    }
+    // The Java brazier bowl is a filled isometric vessel, not a hollow frame.
+    let bowl = sample(8 + 3 * 46 + 16, 24);
+    assert!(
+        bowl[3] > 200 && bowl[0] > 20,
+        "brazier icon fills the bowl instead of leaving a hollow frame: {bowl:?}"
+    );
+    Ok(())
+}

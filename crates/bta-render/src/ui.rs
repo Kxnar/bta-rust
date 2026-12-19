@@ -563,7 +563,7 @@ impl UiDrawList {
         side_tint: [u8; 4],
         slot: SlotRect,
     ) -> bool {
-        use bta_assets::models::{Archetype, NO_MODEL};
+        use bta_assets::models::Archetype;
         if let Some(pose) = assets.pack_block_display(vis, "gui")
             && let Some(model) = assets.visuals.model(vis)
         {
@@ -581,6 +581,17 @@ impl UiDrawList {
             | Archetype::Fire
             | Archetype::Wire => return false,
             _ => {}
+        }
+        // `ItemModelBlock.renderGui` draws the compiled JSON model with its `gui`
+        // display pose, including stock piston and brazier models.
+        if let Some(pose) = assets.block_gui_display(vis, block_id)
+            && let Some(model) = assets.visuals.model(vis)
+            && !model.elements.is_empty()
+        {
+            self.draws.push(Draw::PosedBlock(project_block_model(
+                model, pose, top_tint, side_tint, slot,
+            )));
+            return true;
         }
         // Extra Y quarter-turns relative to DEFAULT_BLOCK_GUI (Ry=225°).
         // E.g. stairs.json uses Ry=135° -> -90° -> 3 clockwise steps around +Y: (x,z) -> (1-z,x).
@@ -603,19 +614,6 @@ impl UiDrawList {
             slot
         };
         let turns = (((gui_ry - 225.0) / 90.0).round() as i32).rem_euclid(4);
-        let rot_box = |from: [f32; 3], to: [f32; 3]| -> ([f32; 3], [f32; 3]) {
-            let [x0, y0, z0] = from;
-            let [x1, y1, z1] = to;
-            match turns {
-                // +90° (Ry=315°): (x, z) -> (z, 1 - x)
-                1 => ([z0, y0, 1.0 - x1], [z1, y1, 1.0 - x0]),
-                // +180° (Ry=45°): (x, z) -> (1 - x, 1 - z)
-                2 => ([1.0 - x1, y0, 1.0 - z1], [1.0 - x0, y1, 1.0 - z0]),
-                // -90° (Ry=135°, e.g. stairs): (x, z) -> (1 - z, x)
-                3 => ([1.0 - z1, y0, x0], [1.0 - z0, y1, x1]),
-                _ => (from, to),
-            }
-        };
         // Face index mapping for (East=+X screen-left, North=-Z screen-right) after `turns`:
         // 2=North(-Z), 3=South(+Z), 4=West(-X), 5=East(+X).
         let (left_face_idx, right_face_idx) = match turns {
@@ -624,47 +622,6 @@ impl UiDrawList {
             3 => (2, 4), // -90° (Ry=135°): -Z -> +X, -X -> -Z
             _ => (5, 2), // 0° (Ry=225°): +X -> +X, -Z -> -Z
         };
-        if vis.model != NO_MODEL
-            && let Some(model) = assets.visuals.models.get(vis.model as usize)
-            && !model.elements.is_empty()
-        {
-            let boxes: Vec<_> = model
-                .elements
-                .iter()
-                .map(|e| {
-                    let raw_from = e.from.map(|v| (v / 16.0).clamp(0.0, 1.0));
-                    let raw_to = e.to.map(|v| (v / 16.0).clamp(0.0, 1.0));
-                    let (from, to) = rot_box(raw_from, raw_to);
-                    // View depth z2 = 0.3125 * y_mid + 0.38273 * (x_mid - z_mid) (larger = closer).
-                    let depth = 0.3125 * (from[1] + to[1])
-                        + 0.382_732_8 * ((from[0] + to[0]) - (from[2] + to[2]));
-                    (e, from, to, depth)
-                })
-                .collect();
-            let mut order: Vec<usize> = (0..boxes.len()).collect();
-            order.sort_by(|&a, &b| boxes[a].3.total_cmp(&boxes[b].3));
-            for idx in order {
-                let (e, from, to, _) = boxes[idx];
-                let face = |fi: usize, tint: [u8; 4]| {
-                    e.faces[fi].map(|f| {
-                        let mut uv = f.uv.map(|v| v / 16.0);
-                        if fi == 1 && (turns == 1 || turns == 3) {
-                            uv = [uv[1], uv[0], uv[3], uv[2]];
-                        }
-                        let t = if f.tint_index >= 0 { tint } else { [255; 4] };
-                        (f.layer, uv, t)
-                    })
-                };
-                self.iso_cuboid(
-                    IsoBounds { from, to },
-                    face(1, top_tint),
-                    face(left_face_idx, side_tint),
-                    face(right_face_idx, side_tint),
-                    slot,
-                );
-            }
-            return true;
-        }
         let s = vis.side_layers;
         let top_l = s[1];
         let left_l = s[left_face_idx];
@@ -1194,8 +1151,11 @@ mod tests {
                 assert!(ui.iso_block_model(assets, id, 0, [255; 4], [255; 4], slot));
                 ui.draws
                     .into_iter()
-                    .map(|draw| match draw {
-                        Draw::Quad(sprite) => sprite.rect,
+                    .flat_map(|draw| match draw {
+                        Draw::Quad(sprite) => vec![sprite.rect],
+                        Draw::PosedBlock(faces) => {
+                            faces.into_iter().map(|sprite| sprite.rect).collect()
+                        }
                         _ => unreachable!(),
                     })
                     .collect::<Vec<_>>()
@@ -1227,6 +1187,80 @@ mod tests {
                     assert!((y - oy - dy).abs() < 1e-5, "GUI translation for {id}");
                 }
             }
+        }
+        {
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            let slot = SlotRect {
+                x: 0.,
+                y: 0.,
+                size: 32.,
+            };
+            let faces = |id| {
+                let mut ui = UiDrawList::new();
+                assert!(ui.iso_block_model(&assets, id, 0, [255; 4], [255; 4], slot));
+                match ui.draws.into_iter().next() {
+                    Some(Draw::PosedBlock(faces)) => faces,
+                    other => panic!("block {id} GUI icon was {other:?}"),
+                }
+            };
+            for id in [520_u16, 521, 524] {
+                let model = assets
+                    .visuals
+                    .model(assets.visuals.get(usize::from(id), 0))
+                    .unwrap();
+                assert_eq!(model.elements.len(), 1, "piston {id} inventory model");
+                let rotations: Vec<_> = model.elements[0]
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(dir, face)| face.map(|face| (dir, face.rotation, face.layer)))
+                    .collect();
+                assert!(
+                    rotations.iter().any(|&(dir, rot, _)| dir == 5 && rot == 90)
+                        && rotations
+                            .iter()
+                            .any(|&(dir, rot, _)| dir == 4 && rot == 270)
+                        && rotations
+                            .iter()
+                            .any(|&(dir, rot, _)| dir == 0 && rot == 180),
+                    "piston {id} keeps Java face rotations: {rotations:?}"
+                );
+                let sprites = faces(id);
+                assert_eq!(sprites.len(), 3, "piston {id} shows three GUI faces");
+                let east = model.elements[0].faces[5].unwrap();
+                assert!(
+                    sprites.iter().any(|sprite| {
+                        sprite.kind == 18 && sprite.layer == u32::from(east.layer)
+                    }),
+                    "piston {id} applies the east-face 90° UV rotation"
+                );
+            }
+            let brazier = assets.visuals.model(assets.visuals.get(631, 0)).unwrap();
+            assert_eq!(brazier.elements.len(), 2);
+            assert!(brazier.elements[1].from[0] > brazier.elements[1].to[0]);
+            let sprites = faces(631);
+            assert!(
+                sprites.len() > 3,
+                "brazier GUI icon keeps the open bowl faces, got {}",
+                sprites.len()
+            );
+            let inner_layers: Vec<_> = brazier.elements[1]
+                .faces
+                .iter()
+                .flatten()
+                .map(|face| u32::from(face.layer))
+                .collect();
+            assert!(
+                sprites
+                    .iter()
+                    .any(|sprite| inner_layers.contains(&sprite.layer)),
+                "brazier GUI icon draws the inverted inner cuboid"
+            );
         }
     }
 }
