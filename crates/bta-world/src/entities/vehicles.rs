@@ -326,10 +326,10 @@ impl Entity<WorldEntityKind> {
             origin + DVec3::new(f64::from(x) * 0.5, f64::from(y), f64::from(z) * 0.5)
         });
         let line = (b - a) * DVec3::new(1., 0., 1.);
-        let unit = line.normalize();
+        let length = line.length();
         let u = (self.state.position - a).dot(line) / line.length_squared();
         let mut speed = self.velocity.x.hypot(self.velocity.z)
-            * if self.velocity.dot(unit) < 0. {
+            * if self.velocity.dot(line) < 0. {
                 -1.
             } else {
                 1.
@@ -337,9 +337,9 @@ impl Entity<WorldEntityKind> {
         if id == 541 && meta & 8 == 0 {
             speed = if speed.abs() < 0.03 { 0. } else { speed * 0.5 };
         }
-        self.velocity = unit * speed;
+        self.velocity = line * speed / length;
         if let Some(v) = rider
-            && speed.abs() < 0.01
+            && self.velocity.x.hypot(self.velocity.z) < f64::from(0.01_f32)
         {
             self.velocity += v * DVec3::new(0.05, 0., 0.05);
         }
@@ -383,7 +383,7 @@ impl Entity<WorldEntityKind> {
             let height = rail_height(next, direction, self.state.position);
             let speed = self.velocity.length();
             if speed > 0. {
-                self.velocity *= (speed + (old_height - height) * 0.05) / speed;
+                self.velocity = self.velocity / speed * (speed + (old_height - height) * 0.05);
             }
             self.state.position.y = height;
         }
@@ -410,10 +410,16 @@ impl Entity<WorldEntityKind> {
                     Direction::West
                 };
                 // RAIL-04: BlockLogic.canBoostMinecarts needs a normal cube.
+                // A wall starts only the rail axis, preserving lateral rider input.
+                let axis = if shape == 0 {
+                    &mut self.velocity.z
+                } else {
+                    &mut self.velocity.x
+                };
                 if crate::redstone::normal_cube(w, p.offset(d)) {
-                    self.velocity = unit * 0.02;
+                    *axis = 0.02;
                 } else if crate::redstone::normal_cube(w, p.offset(d.opposite())) {
-                    self.velocity = unit * (-0.02);
+                    *axis = -0.02;
                 }
             }
         }
@@ -422,6 +428,16 @@ impl Entity<WorldEntityKind> {
 
     fn cart_move(&mut self, w: &World, movement: DVec3) {
         let bounds = self.ext_bounds();
+        // Entity.move recovers the center from the translated bounds. Adding
+        // delta directly can select the wrong rail on the next half-tick.
+        let center = |delta: DVec3| {
+            let moved = bounds.offset(delta.x, delta.y, delta.z);
+            DVec3::new(
+                (moved.min_x + moved.max_x) * 0.5,
+                moved.min_y + f64::from(0.35_f32),
+                (moved.min_z + moved.max_z) * 0.5,
+            )
+        };
         // World.getCubes returns an empty list if the sweep, including the
         // extra high-side cell, reaches a chunk that is not loaded.
         let sweep = bounds.expand(movement.x, movement.y, movement.z);
@@ -429,12 +445,12 @@ impl Entity<WorldEntityKind> {
         if chunks(sweep.min_x, sweep.max_x).any(|x| {
             chunks(sweep.min_z, sweep.max_z).any(|z| !w.has_chunk(crate::ChunkPos { x, z }))
         }) {
-            self.state.position += movement;
+            self.state.position = center(movement);
             self.grounded = false;
             return;
         }
         let moved = move_body(w, bounds, movement, self.grounded, 0.);
-        self.state.position += moved.delta;
+        self.state.position = center(moved.delta);
         self.grounded = moved.grounded;
         for axis in 0..3 {
             if movement[axis] != moved.delta[axis] {
@@ -1002,6 +1018,157 @@ impl Entities {
 mod damage_tests {
     use super::*;
     use crate::{ChunkPos, WorldType};
+
+    #[test]
+    fn minecart_returns_to_station_or_loops_by_junction_orientation() {
+        // Pinned 8.0.1 EntityMinecart.tick. The return track meets a straight
+        // north-south rail sideways. With zero dot product the EXITS order
+        // gives +Z for both layouts, even when that leads out of the loop.
+        for station_south in [false, true] {
+            let mut world = World::new(1, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let z_at = |z| if station_south { 13 - z } else { z };
+            for z in 1..=14 {
+                world.set_block(BlockPos { x: 5, y: 9, z }, STONE, 0);
+            }
+            for (x, z, shape) in [
+                (5, 4, 0),
+                (5, 5, 0),
+                (5, 6, 0),
+                (5, 7, 0),
+                (5, 8, 0),
+                (5, 9, 9),
+                (6, 9, 1),
+                (7, 9, 8),
+                (7, 8, 0),
+                (7, 7, 0),
+                (7, 6, 7),
+                (6, 6, 1),
+                (4, 6, 1),
+                (3, 6, 1),
+            ] {
+                let p = BlockPos {
+                    x,
+                    y: 10,
+                    z: z_at(z),
+                };
+                world.set_block(p.offset(Direction::Down), STONE, 0);
+                let meta = match (station_south, shape) {
+                    (true, 9) => 6,
+                    (true, 8) => 7,
+                    (true, 7) => 8,
+                    _ => shape,
+                };
+                if (x, z) == (5, 8) {
+                    world.set_block(p, 541, 8);
+                } else {
+                    world.set_block(p, 540, meta);
+                }
+            }
+            let mut entities = Entities::default();
+            let speed = if station_south { -0.2 } else { 0.2 };
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(5.5, 10.5, f64::from(z_at(4)) + 0.5),
+                DVec3::Z * speed,
+            );
+            let cart = &mut entities.extra[0];
+            for tick in 1..=400 {
+                cart.cart(&world, None, &mut [], &mut [], &mut Vec::new());
+                let (x, y, z, vz) = match (station_south, tick) {
+                    (_, 32) => (
+                        5.5,
+                        10.5,
+                        f64::from(z_at(6)) + 0.623512567884141,
+                        0.11857206516877494,
+                    ),
+                    (true, 400) => (5.5, 10.349999994039536, 10.055019931861738, 0.),
+                    (false, 400) => (7.5, 10.5, 7.341941094379148, -0.21147375407002858),
+                    _ => continue,
+                };
+                assert!(
+                    cart.state.position.abs_diff_eq(DVec3::new(x, y, z), 1e-12),
+                    "tick {tick}: {:?}",
+                    cart.state.position
+                );
+                assert!(cart.velocity.abs_diff_eq(DVec3::Z * vz, 1e-12));
+            }
+        }
+    }
+
+    #[test]
+    fn minecart_station_entry_and_rider_launch() {
+        // One complete Java tick, including the second rail lookup after movement.
+        let mut world = World::new(1, WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        for x in 4..=9 {
+            world.set_block(BlockPos { x, y: 9, z: 5 }, STONE, 0);
+            world.set_block(BlockPos { x, y: 10, z: 5 }, 540, 1);
+        }
+        world.set_block(BlockPos { x: 3, y: 10, z: 5 }, STONE, 0);
+        for (x, speed, rider, rail, meta, expected_x, expected_v) in [
+            (
+                7.75,
+                0.24999999999999953,
+                None,
+                8,
+                1,
+                8.12,
+                0.11519999999999977,
+            ),
+            (
+                7.75,
+                0.24999999999999953,
+                None,
+                8,
+                9,
+                8.24,
+                0.29039999999999955,
+            ),
+            (
+                4.5,
+                0.0099999999,
+                Some(DVec3::X * 0.12),
+                8,
+                1,
+                4.5194774998502245,
+                0.0159220899005991,
+            ),
+            (
+                4.5,
+                0.,
+                Some(DVec3::Z * 0.1),
+                4,
+                9,
+                4.515458921423001,
+                0.08055005954497517,
+            ),
+        ] {
+            world.set_block(
+                BlockPos {
+                    x: rail,
+                    y: 10,
+                    z: 5,
+                },
+                541,
+                meta,
+            );
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(x, 10.5, 5.5),
+                DVec3::X * speed,
+            );
+            let cart = &mut entities.extra[0];
+            cart.cart(&world, rider, &mut [], &mut [], &mut Vec::new());
+            assert!(
+                (cart.state.position.x - expected_x).abs() < 1e-12,
+                "{:?}",
+                cart.state.position
+            );
+            assert!(cart.velocity.abs_diff_eq(DVec3::X * expected_v, 1e-12));
+        }
+    }
 
     #[test]
     fn minecart_mounting_pushing_and_furnace_pairs() {
