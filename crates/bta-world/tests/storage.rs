@@ -1556,3 +1556,73 @@ fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<
     assert!(!still_dirty, "batch load failed to persist relocation");
     Ok(())
 }
+
+fn region_snapshot(root: &Path) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let dir = root.join("dimensions/0/region");
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "mcr") {
+                files.push((path.clone(), fs::read(&path)?));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+#[test]
+fn clean_reopen_quit_save_does_not_rewrite_region_files() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "CleanQuit",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
+    let positions: Vec<ChunkPos> = (-2..=2)
+        .flat_map(|z| (-2..=2).map(move |x| ChunkPos { x, z }))
+        .collect();
+    sim.world.ensure_chunks(positions.clone())?;
+    sim.world.set_block(BlockPos { x: 1, y: 8, z: 1 }, STONE, 0);
+    sim.save_dirty_chunks()?;
+    drop(sim);
+
+    let mut reopened = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    reopened.world.ensure_chunks(positions.clone())?;
+    for &p in &positions {
+        let (_, dirty) = World::prepare_chunk_for_insert(
+            reopened.world.storage.as_ref(),
+            &reopened.world.generator,
+            &reopened.world.blocks,
+            p,
+        )?;
+        assert!(!dirty, "saved chunk {p:?} should load clean");
+    }
+    let before = region_snapshot(&tmp.0)?;
+    assert!(!before.is_empty(), "expected region files before clean quit save");
+    reopened.save_dirty_chunks()?;
+    let after = region_snapshot(&tmp.0)?;
+    assert_eq!(before, after, "clean quit save rewrote region files");
+
+    reopened
+        .world
+        .set_block(BlockPos { x: 2, y: 8, z: 2 }, DIRT, 0);
+    reopened.save_dirty_chunks()?;
+    drop(reopened);
+
+    let edited = World::open_save_dir(&tmp.0)?;
+    assert_eq!(
+        edited
+            .storage
+            .as_ref()
+            .unwrap()
+            .load_chunk(ChunkPos { x: 0, z: 0 })?
+            .unwrap()
+            .get_block(2, 8, 2)
+            & 0x3fff,
+        DIRT
+    );
+    Ok(())
+}

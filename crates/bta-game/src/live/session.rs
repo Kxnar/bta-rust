@@ -388,7 +388,10 @@ impl LiveApp {
                         .save_dirty_chunks()
                         .context("saving world")
                         .inspect_err(|e| tracing::error!("save failed: {e:#}"))?;
-                    tracing::info!(elapsed_ms = app::ms_since(start), "world saved");
+                    tracing::info!(
+                        elapsed_ms = app::ms_since(start),
+                        "world saved (before session drop)"
+                    );
                 }
                 drop(session);
                 Ok(())
@@ -402,25 +405,39 @@ impl LiveApp {
     }
 
     pub(super) fn quit_to_title(&mut self) {
+        let start = Instant::now();
         tracing::info!("returning to title");
+        let music_start = Instant::now();
         self.restore_photo_clock();
         self.audio.stop_music();
+        let music_ms = app::ms_since(music_start);
         self.launcher.config.extra.remove("show_collision_boxes");
         self.pause_save = None;
         self.gui.pause_saving_since = None;
         // Release renderer references while Session still holds chunk Arcs so
         // deallocation runs off the main thread when Session drops.
+        let renderer_start = Instant::now();
         if let Some(r) = &mut self.renderer
             && let Err(e) = r.clear_world()
         {
             tracing::warn!("renderer world cleanup failed: {e:#}");
         }
+        let renderer_cleanup_ms = app::ms_since(renderer_start);
+        let summary_and_spawn_start = Instant::now();
         if let Some(session) = self.session.take() {
             self.update_closed_world_summary(&session);
             self.spawn_close_session(session);
         }
+        let summary_and_spawn_ms = app::ms_since(summary_and_spawn_start);
         // `Minecraft.displayScreen(ScreenMainMenu)` calls `hudIngame.clearChatMessages()`.
         self.gui.return_to_title();
+        tracing::info!(
+            music_ms,
+            renderer_cleanup_ms,
+            summary_and_spawn_ms,
+            elapsed_ms = app::ms_since(start),
+            "title screen queued; world save continues in background"
+        );
     }
 
     pub(super) fn exit_app(&mut self, el: &ActiveEventLoop) {
