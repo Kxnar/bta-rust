@@ -299,16 +299,21 @@ impl LiveApp {
             return;
         }
         let now = unix_millis();
-        let target_canon = session.save_root.canonicalize().ok();
         let storage = session.sim.world.storage.as_ref();
-        if let Some(entry) = self.gui.worlds.native.iter_mut().find(|w| {
-            same_world_path(
-                &w.path,
-                w.path.canonicalize().ok().as_deref(),
-                &session.save_root,
-                target_canon.as_deref(),
-            )
-        }) {
+        // Menu opens already carry the listed path. Avoid opening a filesystem
+        // handle for every other save on Windows just to resolve aliases.
+        let worlds = &mut self.gui.worlds.native;
+        let index = worlds
+            .iter()
+            .position(|w| w.path == session.save_root)
+            .or_else(|| {
+                let target = session.save_root.canonicalize().ok()?;
+                worlds
+                    .iter()
+                    .position(|w| w.path.canonicalize().is_ok_and(|p| p == target))
+            });
+        if let Some(index) = index {
+            let entry = &mut worlds[index];
             entry.last_played = now;
             if let Some(storage) = storage {
                 if !storage.level.level_name.is_empty() {
@@ -393,7 +398,12 @@ impl LiveApp {
                         "world saved (before session drop)"
                     );
                 }
+                let drop_start = Instant::now();
                 drop(session);
+                tracing::info!(
+                    elapsed_ms = app::ms_since(drop_start),
+                    "world session dropped"
+                );
                 Ok(())
             })
             .expect("spawning bta-world-close thread");
@@ -406,6 +416,7 @@ impl LiveApp {
 
     pub(super) fn quit_to_title(&mut self) {
         let start = Instant::now();
+        self.quit_started = Some(start);
         tracing::info!("returning to title");
         self.restore_photo_clock();
         let music_start = Instant::now();
@@ -423,18 +434,21 @@ impl LiveApp {
             tracing::warn!("renderer world cleanup failed: {e:#}");
         }
         let renderer_cleanup_ms = app::ms_since(renderer_start);
-        let summary_and_spawn_start = Instant::now();
+        let summary_start = Instant::now();
+        let mut summary_ms = 0.;
         if let Some(session) = self.session.take() {
             self.update_closed_world_summary(&session);
+            summary_ms = app::ms_since(summary_start);
             self.spawn_close_session(session);
         }
-        let summary_and_spawn_ms = app::ms_since(summary_and_spawn_start);
+        let spawn_ms = app::ms_since(summary_start) - summary_ms;
         // `Minecraft.displayScreen(ScreenMainMenu)` calls `hudIngame.clearChatMessages()`.
         self.gui.return_to_title();
         tracing::info!(
             music_ms,
             renderer_cleanup_ms,
-            summary_and_spawn_ms,
+            summary_ms,
+            spawn_ms,
             elapsed_ms = app::ms_since(start),
             "title screen queued; world save continues in background"
         );

@@ -74,6 +74,19 @@ impl LiveApp {
         {
             self.gui.push(Screen::Pause);
         }
+        // The final checkpoint covers pending pause work. Hand off the session
+        // before doing more work for a world that will never be displayed again.
+        if self.input.pressed
+            && self.screenshot.is_none()
+            && let Some(renderer) = &self.renderer
+            && self.gui.take_pause_quit(
+                &mut self.input,
+                renderer.gpu.dimensions(),
+                self.launcher.config.gui_scale,
+            )
+        {
+            self.quit_to_title();
+        }
         self.update_pause_save(now);
         self.update_music(dt);
         if super::presence::AVAILABLE {
@@ -449,6 +462,12 @@ impl LiveApp {
         let draw_start = Instant::now();
         match renderer.render_frame(&frame, &self.ui) {
             Ok(stats) => {
+                if let Some(start) = self.quit_started.take() {
+                    tracing::info!(
+                        elapsed_ms = app::ms_since(start),
+                        "first frame presented after quit"
+                    );
+                }
                 let timing = super::diagnostics::Timings {
                     start: now,
                     ticks,

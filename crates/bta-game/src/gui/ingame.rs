@@ -4,7 +4,37 @@ use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, icon_button, option
 #[cfg(test)]
 use bta_render::UiDrawList;
 
+fn quit_button(lw: f32, lh: f32) -> [f32; 4] {
+    [
+        (lw / 2.).floor() - 100.,
+        (lh / 4.).floor() - 16. + 120.,
+        200.,
+        20.,
+    ]
+}
+
 impl GuiState {
+    /// Resolve this transition before another round of world streaming and rendering.
+    pub(crate) fn take_pause_quit(
+        &mut self,
+        input: &mut super::UiInput,
+        (w, h): (u32, u32),
+        scale: u32,
+    ) -> bool {
+        if !input.pressed || self.top() != Some(&Screen::Pause) {
+            return false;
+        }
+        let s = super::scaled_resolution(w as f32, h as f32, scale) as f32;
+        let rect = quit_button((w as f32 / s).ceil(), (h as f32 / s).ceil());
+        if !super::widgets::inside(rect, input.mouse.map(|v| v / s)) {
+            return false;
+        }
+        // The title is drawn on this same frame. Never replay the click there.
+        input.end_frame();
+        self.button_clicked = true;
+        true
+    }
+
     /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
     /// grid (`y0 = -16` offsets from `height / 4`) and the bug-report button.
     pub(super) fn pause(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
@@ -73,7 +103,7 @@ impl GuiState {
             self.open_photo_mode();
         }
         if ui.button(
-            [cx - 100.0, q + 120.0, 200.0, 20.0],
+            quit_button(lw, lh),
             label(
                 "gui.ingame_menu.button.save_and_quit",
                 "Save and quit to title",
@@ -156,6 +186,29 @@ mod tests {
 
     fn measure(t: &str) -> f32 {
         t.chars().count() as f32 * 6.0
+    }
+
+    #[test]
+    fn pause_quit_consumes_only_the_scaled_button_press() {
+        let mut gui = GuiState::default();
+        let mut input = UiInput {
+            pressed: true,
+            mouse: [480., 378.],
+            ..Default::default()
+        };
+        assert!(!gui.take_pause_quit(&mut input, (960, 600), 2));
+        gui.push(Screen::Pause);
+        for mouse in [[480., 330.], [279., 378.], [680., 378.], [480., 398.]] {
+            input.mouse = mouse;
+            assert!(!gui.take_pause_quit(&mut input, (960, 600), 2));
+            assert!(input.pressed);
+        }
+        input.mouse = [280., 358.];
+        assert!(gui.take_pause_quit(&mut input, (960, 600), 2));
+        assert!(!input.pressed);
+        assert!(gui.take_button_click());
+        assert!(!gui.take_pause_quit(&mut input, (960, 600), 2));
+        assert!(!gui.take_button_click());
     }
 
     #[test]

@@ -22,7 +22,9 @@ impl Sim {
     }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        let start = std::time::Instant::now();
         let tag = self.prepare_world_data()?;
+        let prepared = start.elapsed();
         self.world
             .storage
             .as_ref()
@@ -36,7 +38,14 @@ impl Sim {
         })?;
         storage.dimension.weather = self.weather_manager.saved();
         storage.level.time = self.seasons.time;
+        let chunks = start.elapsed();
         storage.save_metadata_and_player(tag.clone())?;
+        tracing::debug!(
+            prepare_us = prepared.as_micros() as u64,
+            chunks_us = (chunks - prepared).as_micros() as u64,
+            metadata_us = (start.elapsed() - chunks).as_micros() as u64,
+            "final checkpoint"
+        );
         self.original_player = tag;
         Ok(())
     }
