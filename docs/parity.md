@@ -174,27 +174,58 @@ General supports Item Descriptions and Show Food Regen. Crafting hints follow
 Swap Crafting Buttons. The creative palette includes tagged filled buckets.
 The HUD editor moves 11 components, including the hotbar, health, chat, and
 subtitles. Native controller tests use a virtual SDL gamepad. Optional local cape
-art follows the Cape setting. Java 8.0.1 shows Discord Rich Presence on
-General → Miscellaneous (default off). BTA-Rust keeps that switch unavailable
-until the remaining IPC and multiplayer gaps are closed.
+art follows the Cape setting. Arbitrary custom item data and specialized HUD
+and Debug tools still have coverage gaps beyond the stock catalog.
 
-Linux mock IPC covers Discord absent, a listening socket, disable clearing
-through the crate `SET_ACTIVITY` packet with a null activity separately from
-IPC close (`op = 2`), real socket shutdown then a fresh handshake, mock restart,
-world-to-menu payloads, Drop cleanup, and the 4096 ms refresh cadence via
-simulated `Instant`. Those checks run in an isolated child test process whose
-`XDG_RUNTIME_DIR`/`TMPDIR`/`TMP`/`TEMP` point at a private directory with
-`SNAP` removed, and the parent requires a child completion marker so an exact
-filter matching zero tests cannot pass. Disabled and throttled updates return
-before reading biome or weather state. Java 8.0.1 activity text was compared
-from `RichPresenceHandlerThread` in the pinned JAR. The live Discord UI was not
-compared: Java uses Discord Game SDK 2.5.6, while this client uses
-`discord-rich-presence` IPC. Multiplayer party size is unimplemented here.
-Windows and macOS IPC were not run. Process quit on a real Discord client was
-not observed.
+### Discord Rich Presence (#16)
 
-Arbitrary custom item data and specialized HUD and Debug tools still have
-coverage gaps beyond the stock catalog.
+Java 8.0.1 offers a default-off switch under General → Miscellaneous. Rust
+keeps it out of Options and search, removes old opt-ins on load and skips
+the entire update call in the live frame loop.
+
+On Linux x86-64, a local Java 17 fixture ran the pinned JAR's unmodified
+`RichPresenceHandlerThread.run` with synthetic game objects, a no-op download
+and a recording SDK substitute. A separate optimized Rust harness drove the
+presence worker against a private Unix socket. Both produced these fields
+with the same start time throughout each run and the large image `bta-logo`.
+
+| Scene | Details | State | Party size |
+| --- | --- | --- | --- |
+| Menu before and after play | omitted | In the main menu | omitted |
+| Playing | Singleplayer | In the Overworld, exploring a forest in the rain | omitted |
+| Pause screen | Singleplayer (paused) | In the Overworld, exploring a forest in the rain | omitted |
+| Three synthetic players, pause open | Multiplayer | In the Overworld, exploring a forest in the rain | 3 / 100 |
+
+Java reads `sendQueue.players.size()` and fixes the maximum at 100. The
+activity reveals dimension, biome, weather and party count. It omits world
+name, seed, coordinates, player names, server name and address. The Rust IPC
+envelope also carries the process ID and a nonce. The live Rust session has
+no multiplayer roster, so only the serializer and worker exercised party data.
+
+Java published immediately, then after 256 sleeps of 16 ms (4143–4180 ms
+observed). Rust checks a 4096 ms deadline on updates (4095.5–4097.5 ms
+between received packets with 1 ms polling). Across 14,262 calls the longest
+caller time was 0.207 ms. These are fixture measurements, not frame rates.
+Java closed its core on the next disabled poll. Rust requests cleanup on
+disable and waits up to 250 ms on drop (0.083 ms with a responsive peer,
+250.096 ms with READY withheld).
+
+`cargo test --locked -p bta-game --bin bta-rust -- presence config_defaults_roundtrip options_screen_shortcuts`
+covers the saved preference, search, simulated deadlines and isolated IPC.
+The child redirects all four socket search roots and unsets SNAP. Tests
+exercise absence followed by startup, an existing listener, delayed READY,
+disconnect and restart during play, pause and world exit. A parent observes
+the exiting child's activity, null `SET_ACTIVITY` and close (opcode 2) in order.
+In a separate alternating test with immediate process exit after dropping
+`Presence`, the listener received both cleanup packets in 2 of 10 runs at
+`556ee2a` and 10 of 10 with the bounded wait.
+
+Keep unavailable pending live roster support, native SDK and Discord UI
+verification (including quit), and Windows and macOS testing. A peer that
+never replies can block the IPC worker and prevent clear or reconnect.
+The quit timeout bounds the caller's wait and cannot guarantee delivery.
+Java starts its clock after SDK initialization, Rust on first enabled use.
+No public activity or real account was used.
 
 ## Performance reference
 
