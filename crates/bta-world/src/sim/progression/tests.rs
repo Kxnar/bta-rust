@@ -457,6 +457,65 @@ fn achievements_acid_and_combat_encounters() {
         sim.record_player_movement();
         assert_eq!(count(&sim, "acid_bath"), 1);
 
+        // Player.acidTick: hasInvulnerablePlayer resets acidStandingTicks.
+        for mode in [Gamemode::Creative, Gamemode::Spectator] {
+            let mut sim = setup(&[("acid_bath", None)]);
+            sim.player.gamemode = mode;
+            sim.player.movement_stats.acid = true;
+            for _ in 0..201 {
+                sim.record_player_movement();
+            }
+            assert_eq!(count(&sim, "acid_bath"), 0, "{mode:?}");
+            assert_eq!(sim.progress.acid_contact_ticks, 0, "{mode:?}");
+            assert!(sim.drain_achievement_toasts().is_empty(), "{mode:?}");
+        }
+        {
+            let mut sim = setup(&[("acid_bath", None)]);
+            sim.player.movement_stats.acid = true;
+            for _ in 0..200 {
+                sim.record_player_movement();
+            }
+            assert_eq!(sim.progress.acid_contact_ticks, 200);
+            sim.player.gamemode = Gamemode::Spectator;
+            sim.record_player_movement();
+            assert_eq!(sim.progress.acid_contact_ticks, 0);
+            assert_eq!(count(&sim, "acid_bath"), 0);
+            sim.player.gamemode = Gamemode::Survival;
+            for _ in 0..200 {
+                sim.record_player_movement();
+            }
+            assert_eq!(count(&sim, "acid_bath"), 0);
+            sim.record_player_movement();
+            assert_eq!(count(&sim, "acid_bath"), 1);
+        }
+        for mode in [Gamemode::Hardcore, Gamemode::Adventure] {
+            let mut sim = setup(&[("acid_bath", None)]);
+            sim.player.gamemode = mode;
+            sim.player.movement_stats.acid = true;
+            for _ in 0..200 {
+                sim.record_player_movement();
+            }
+            assert_eq!(count(&sim, "acid_bath"), 0, "{mode:?}");
+            sim.record_player_movement();
+            assert_eq!(count(&sim, "acid_bath"), 1, "{mode:?}");
+        }
+        {
+            let mut sim = setup(&[("acid_bath", None)]);
+            sim.player.gamemode = Gamemode::Spectator;
+            let feet = BlockPos::from_coords(sim.player.position.to_array());
+            sim.world.ensure_chunk(feet.chunk()).unwrap();
+            sim.world.set_block(feet, FLUID_ACID_STILL, 0);
+            sim.world
+                .set_block(feet.offset(Direction::Up), FLUID_ACID_STILL, 0);
+            for _ in 0..201 {
+                sim.step(Default::default()).unwrap();
+            }
+            assert!(sim.player.movement_stats.acid);
+            assert_eq!(sim.progress.acid_contact_ticks, 0);
+            assert_eq!(count(&sim, "acid_bath"), 0);
+            assert!(sim.drain_achievement_toasts().is_empty());
+        }
+
         sim.dimension = 1;
         sim.player.movement_stats.delta = DVec3::new(0.01, 0., 0.);
         sim.player.movement_stats.water = true;
