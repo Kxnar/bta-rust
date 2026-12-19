@@ -44,6 +44,12 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
         listener: Listener::default(),
         stereo: stream.config().channel_count() == 2,
     };
+    // Rodio's mixer returns None when every voice ends. Keep a silent source so
+    // the output callback keeps polling and later sounds still start.
+    output.mixer.add(rodio::source::Zero::new(
+        if output.stereo { 2 } else { 1 },
+        hrtf::RATE,
+    ));
 
     let mut voices = Voices::default();
     let mut cache = HashMap::new();
@@ -282,7 +288,7 @@ fn start_sink(
             pan.set(output.listener.angles(position.position));
             pan
         });
-    let source = source.speed(sound.pitch);
+    let source = Resampler::new(source, sound.pitch, hrtf::RATE);
     let voice = VoiceOutput {
         channels: source.channels(),
         rate: source.sample_rate(),
@@ -325,6 +331,122 @@ impl Source for VoiceOutput {
 
     fn sample_rate(&self) -> u32 {
         self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Resamples a source with pitch scaling directly to `target_rate` using `f64`
+/// phase math. Rodio's `SampleRateConverter` multiplies `from * pos` in `u32`,
+/// which overflows for high-rate clips (e.g. 176.4 kHz `tile/scrape.ogg` or
+/// 192 kHz cave sounds) at non-integer pitch ratios. It also normalizes
+/// `current_span_len` to `None` so zero-length Vorbis packets are not dropped.
+struct Resampler<S> {
+    input: S,
+    channels: usize,
+    target_rate: u32,
+    step: f64,
+    out_frame: u64,
+    cur_frame: u64,
+    cur: Vec<f32>,
+    next: Vec<f32>,
+    out_ch: usize,
+}
+
+impl<S: Source> Resampler<S> {
+    fn new(mut input: S, pitch: f32, target_rate: u32) -> Self {
+        let channels = usize::from(input.channels().max(1));
+        let input_rate = input.sample_rate();
+        let raw_step = f64::from(input_rate) * f64::from(pitch) / f64::from(target_rate);
+        let step = if raw_step.is_finite() && raw_step > 0.0 {
+            raw_step
+        } else {
+            1.0
+        };
+        let (mut cur, mut next) = (Vec::new(), Vec::new());
+        if step != 1.0 {
+            read_frame(&mut input, &mut cur, channels);
+            read_frame(&mut input, &mut next, channels);
+        }
+        Self {
+            input,
+            channels,
+            target_rate,
+            step,
+            out_frame: 0,
+            cur_frame: 0,
+            cur,
+            next,
+            out_ch: 0,
+        }
+    }
+
+    fn advance_frame(&mut self) {
+        self.cur_frame += 1;
+        std::mem::swap(&mut self.cur, &mut self.next);
+        read_frame(&mut self.input, &mut self.next, self.channels);
+    }
+}
+
+fn read_frame<I: Iterator<Item = f32>>(input: &mut I, out: &mut Vec<f32>, channels: usize) {
+    out.clear();
+    for _ in 0..channels {
+        match input.next() {
+            Some(sample) => out.push(sample),
+            None => break,
+        }
+    }
+}
+
+impl<S: Source> Iterator for Resampler<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.step == 1.0 {
+            return self.input.next();
+        }
+        if self.out_ch == 0 {
+            let target_pos = self.out_frame as f64 * self.step;
+            let target_frame = target_pos.floor() as u64;
+            while self.cur_frame < target_frame {
+                self.advance_frame();
+                if self.cur.is_empty() {
+                    return None;
+                }
+            }
+        }
+        if self.out_ch >= self.cur.len() {
+            return None;
+        }
+        let target_pos = self.out_frame as f64 * self.step;
+        let frac = (target_pos - self.cur_frame as f64) as f32;
+        let cur = self.cur[self.out_ch];
+        let sample = match self.next.get(self.out_ch) {
+            Some(&next) if frac != 0.0 => cur + (next - cur) * frac,
+            _ => cur,
+        };
+        self.out_ch += 1;
+        if self.out_ch == self.channels {
+            self.out_ch = 0;
+            self.out_frame += 1;
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source> Source for Resampler<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels as u16
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.target_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -566,7 +688,10 @@ fn load_sound<'a>(
     }
     let bytes = cache.entry(file).or_insert_with(|| {
         let path = index.find_file(file)?;
-        record_codec::read_compressed(&path).ok().map(Arc::from)
+        record_codec::read_compressed(&path)
+            .ok()
+            .filter(|bytes| !bytes.is_empty())
+            .map(Arc::from)
     });
     match Decoder::new_vorbis(Cursor::new(Arc::clone(bytes.as_ref()?))) {
         Ok(decoder) => Some(decoder),
@@ -709,6 +834,203 @@ mod tests {
         req.placement = Placement::Global;
         let sound = resolve(&sounds, &req, &mut rng).unwrap();
         assert_eq!((sound.gain, sound.priority), (0.5, false));
+    }
+
+    fn pull_mixer(
+        out: &mut rodio::mixer::MixerSource,
+        samples: usize,
+    ) -> (f32, Duration) {
+        let started = std::time::Instant::now();
+        let mut peak = 0.0_f32;
+        let mut slowest = Duration::ZERO;
+        for _ in 0..samples {
+            let step = std::time::Instant::now();
+            let sample = out.next().expect("mixer ended");
+            slowest = slowest.max(step.elapsed());
+            peak = peak.max(sample.abs());
+        }
+        (peak, started.elapsed().max(slowest))
+    }
+
+    #[test]
+    fn high_rate_pitched_voice_keeps_concurrent_and_subsequent_mixer_voices() {
+        // These rates * pitch products are coprime to 48_000 and exceed u32::MAX,
+        // which overflows rodio 0.21's SampleRateConverter::next() and stalls the mixer.
+        for (src_rate, pitch, stereo) in [
+            (176_400, 0.5501_f32, true),
+            (176_400, 0.5501_f32, false),
+            (192_000, 0.517311_f32, true),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mx, mut out) = mixer(2, hrtf::RATE);
+                mx.add(rodio::buffer::SamplesBuffer::new(
+                    1,
+                    hrtf::RATE,
+                    vec![0.25; hrtf::RATE as usize * 2],
+                ));
+                let samples = vec![0.5; (src_rate / 4) as usize];
+                let source = rodio::buffer::SamplesBuffer::new(1, src_rate, samples);
+                let _playing = start_sink(
+                    Output {
+                        listener: Listener::default(),
+                        mixer: &mx,
+                        stereo,
+                    },
+                    source,
+                    &ResolvedSound {
+                        file: "tile/scrape.ogg",
+                        gain: 1.0,
+                        pitch,
+                        priority: false,
+                        attenuation_distance: 16.0,
+                        position: Some(PositionalGain {
+                            position: [0.0, 0.0, 1.0],
+                            gain: 1.0,
+                            range: 16.0,
+                        }),
+                        credit: None,
+                    },
+                );
+                let (during_peak, during_time) = pull_mixer(&mut out, 48_000);
+                mx.add(rodio::buffer::SamplesBuffer::new(
+                    1,
+                    hrtf::RATE,
+                    vec![0.4; 12_000],
+                ));
+                let (after_peak, after_time) = pull_mixer(&mut out, 12_000);
+                let _ = tx.send((during_peak, during_time, after_peak, after_time));
+            });
+            let (during_peak, during_time, after_peak, after_time) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("high-rate pitched voice stalled mixer");
+            assert!(
+                during_time < Duration::from_millis(250),
+                "concurrent mix stalled ({src_rate} Hz @ {pitch}, stereo={stereo}): {during_time:?}"
+            );
+            assert!(during_peak > 0.05, "concurrent tone went silent");
+            assert!(
+                after_time < Duration::from_millis(250),
+                "subsequent mix stalled ({src_rate} Hz @ {pitch}, stereo={stereo}): {after_time:?}"
+            );
+            assert!(after_peak > 0.05, "subsequent tone went silent");
+        }
+    }
+
+    #[test]
+    fn statue_scrape_keeps_concurrent_and_subsequent_mixer_voices() {
+        if !paths::version_root().join(paths::CURRENT_POINTER).exists() {
+            println!("SKIP: no prepared BTA cache");
+            return;
+        }
+        let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
+        let scrape = assets
+            .sounds
+            .resolve_event("tile.scrape")
+            .first()
+            .map(|entry| entry.name.clone())
+            .expect("tile.scrape event");
+        let mut cache = HashMap::new();
+        let mut decoder =
+            load_sound(&assets.sounds, &mut cache, &scrape).expect("decode tile.scrape");
+        assert_eq!(decoder.sample_rate(), 176_400);
+        let decoded = decoder.by_ref().take(2_000_000).count();
+        assert!(decoded > 0, "tile.scrape decoded no samples");
+
+        let dir = std::env::temp_dir().join(format!(
+            "bta-scrape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("tile")).unwrap();
+        std::fs::write(dir.join("tile/scrape.ogg"), []).unwrap();
+        let empty = SoundIndex {
+            roots: vec![dir.clone()],
+            ..assets.sounds.clone()
+        };
+        assert!(
+            load_sound(&empty, &mut HashMap::new(), "tile/scrape.ogg").is_none(),
+            "empty scrape.ogg must play nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let sound = ResolvedSound {
+            file: "tile/scrape.ogg",
+            gain: 1.0,
+            pitch: 0.5,
+            priority: false,
+            attenuation_distance: 16.0,
+            position: Some(PositionalGain {
+                position: [0.0, 0.0, 1.0],
+                gain: 1.0,
+                range: 16.0,
+            }),
+            credit: None,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sounds = assets.sounds.clone();
+        std::thread::spawn(move || {
+            let (mx, mut out) = mixer(2, 48_000);
+            mx.add(rodio::buffer::SamplesBuffer::new(
+                1,
+                48_000,
+                vec![0.25; 48_000 * 3],
+            ));
+            let decoder = load_sound(&sounds, &mut HashMap::new(), "tile/scrape.ogg").unwrap();
+            let _playing = start_sink(
+                Output {
+                    listener: Listener::default(),
+                    mixer: &mx,
+                    stereo: true,
+                },
+                decoder,
+                &ResolvedSound {
+                    file: "tile/scrape.ogg",
+                    gain: 1.0,
+                    pitch: 0.5501,
+                    priority: false,
+                    attenuation_distance: 16.0,
+                    position: Some(PositionalGain {
+                        position: [0.0, 0.0, 1.0],
+                        gain: 1.0,
+                        range: 16.0,
+                    }),
+                    credit: None,
+                },
+            );
+            let (during_peak, during_time) = pull_mixer(&mut out, 96_000);
+            mx.add(rodio::buffer::SamplesBuffer::new(
+                1,
+                48_000,
+                vec![0.4; 24_000],
+            ));
+            let (after_peak, after_time) = pull_mixer(&mut out, 24_000);
+            let _ = tx.send((during_peak, during_time, after_peak, after_time));
+        });
+        let (during_peak, during_time, after_peak, after_time) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tile.scrape mixer stalled");
+        assert!(
+            during_time < Duration::from_millis(250),
+            "concurrent mix stalled: {during_time:?}"
+        );
+        assert!(
+            during_peak > 0.05,
+            "concurrent tone went silent while tile.scrape played"
+        );
+        assert!(
+            after_time < Duration::from_millis(250),
+            "subsequent mix stalled: {after_time:?}"
+        );
+        assert!(
+            after_peak > 0.05,
+            "subsequent sound went silent after tile.scrape"
+        );
+        let _ = sound;
     }
 
     #[test]
