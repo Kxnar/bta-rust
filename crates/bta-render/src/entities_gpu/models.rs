@@ -106,6 +106,31 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("wolf", "wolf", "wolf"),
         def("wolf.tame", "wolf", "wolf_tame"),
         def("wolf.angry", "wolf", "wolf_angry"),
+        // `models.json` `minecraft:wolf` armor: `geometry.wolf` with inflation 0.5.
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.cloth", "wolf", "wolf_armor_cloth")
+        },
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.chain", "wolf", "wolf_armor_chain")
+        },
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.iron", "wolf", "wolf_armor_iron")
+        },
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.gold", "wolf", "wolf_armor_gold")
+        },
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.diamond", "wolf", "wolf_armor_diamond")
+        },
+        MeshDef {
+            inflate: 0.5,
+            ..def("wolf.armor.steel", "wolf", "wolf_armor_steel")
+        },
         def("zombie.pig", "zombie.pig", "pigzombie"),
         def("zombie.armored", "zombie", "zombie_armored"),
         def("pigman", "pigman", "pigman"),
@@ -498,6 +523,19 @@ mod tests {
                     (gear.model, gear.skin.as_str(), gear.inflate),
                     (model, skin, 1.)
                 );
+            }
+            for m in ArmorMaterial::STANDARD {
+                let stem = m.texture_stem();
+                let gear = defs
+                    .iter()
+                    .find(|d| d.key == format!("wolf.armor.{stem}"))
+                    .unwrap();
+                assert_eq!(
+                    (gear.model, gear.skin.as_str(), gear.inflate),
+                    ("wolf", format!("wolf_armor_{stem}").as_str(), 0.5)
+                );
+                let layer = SkinSet::layer(&gear.skin).unwrap() as usize;
+                assert_eq!(SKINS[layer].1, format!("armor/wolf/{stem}.png"));
             }
             for n in 0..4 {
                 let suffix = if n == 0 {

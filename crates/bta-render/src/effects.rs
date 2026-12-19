@@ -291,12 +291,14 @@ pub enum EntityAppearance {
     Snowman,
     Deer,
     /// `tail_angle` in radians (`MobWolf.getTailRotation`).
+    /// `armor` is `MobRendererWolf` layer 1 (`geometry.wolf` inflation 0.5).
     Wolf {
         tamed: bool,
         angry: bool,
         sitting: bool,
         tail_angle: f32,
         shake: Option<bta_world::entities::WolfShakePose>,
+        armor: Option<ArmorMaterial>,
     },
     /// A firefly cluster; `count` glowing points around the position.
     FireflyCluster {

@@ -98,6 +98,12 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     // player renderer. No cape layer is built when the source is absent.
     ("player_cape", "entity/char/cape.png"),
     ("creeper_charged", "armor/power.png"),
+    ("wolf_armor_cloth", "armor/wolf/cloth.png"),
+    ("wolf_armor_chain", "armor/wolf/chain.png"),
+    ("wolf_armor_iron", "armor/wolf/iron.png"),
+    ("wolf_armor_gold", "armor/wolf/gold.png"),
+    ("wolf_armor_diamond", "armor/wolf/diamond.png"),
+    ("wolf_armor_steel", "armor/wolf/steel.png"),
 ];
 
 /// Mob skins with extra `variants.json` textures: mesh/skin key, texture folder below
@@ -339,6 +345,20 @@ fn armor_key(m: ArmorMaterial, piece: &str) -> String {
     format!("armor.{}.{piece}", m.texture_stem())
 }
 
+fn wolf_armor_mesh(m: ArmorMaterial) -> Option<&'static str> {
+    Some(match m {
+        ArmorMaterial::Leather => "wolf.armor.cloth",
+        ArmorMaterial::Chain => "wolf.armor.chain",
+        ArmorMaterial::Iron => "wolf.armor.iron",
+        ArmorMaterial::Gold => "wolf.armor.gold",
+        ArmorMaterial::Diamond => "wolf.armor.diamond",
+        ArmorMaterial::Steel => "wolf.armor.steel",
+        ArmorMaterial::Quiver | ArmorMaterial::GoldenQuiver | ArmorMaterial::IceSkates => {
+            return None;
+        }
+    })
+}
+
 pub(crate) struct Models {
     sheep_colors: [[u8; 4]; 16],
     meshes: BTreeMap<String, (Range<u32>, &'static str)>,
@@ -498,6 +518,7 @@ impl Models {
                 sitting,
                 tail_angle,
                 shake,
+                armor,
             } => {
                 let name = if *angry {
                     "wolf.angry"
@@ -506,15 +527,15 @@ impl Models {
                 } else {
                     "wolf"
                 };
-                simple(
-                    self,
-                    name,
-                    AnimKind::Wolf {
-                        sitting: *sitting,
-                        tail: *tail_angle,
-                        shake: *shake,
-                    },
-                );
+                let kind = AnimKind::Wolf {
+                    sitting: *sitting,
+                    tail: *tail_angle,
+                    shake: *shake,
+                };
+                simple(self, name, kind);
+                if let Some(mesh) = armor.and_then(wolf_armor_mesh) {
+                    simple(self, mesh, kind);
+                }
             }
             EntityAppearance::Boat { pose } => {
                 let root = vehicle_root(pose) * VEHICLE_MODEL;
