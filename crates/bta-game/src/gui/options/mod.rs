@@ -22,7 +22,7 @@ pub(crate) use catalog::{
 use super::{Action, BUTTON_HOVER, GuiContext, GuiState, Ui, WHITE, draw_item_icon, sheets};
 use crate::config::{DEBUG_CHORDS, KEYBINDS, key_display};
 use bta_world::ItemStack;
-use catalog::{Opt, Widget, page_sections};
+use catalog::{Opt, Widget, gui_scale_from_slider, gui_scale_widget, page_sections};
 use layout::{
     CONTROL_W, DIM, HAIRLINE, HEADER, KEY_CLEAR_W, KEY_W, OptionsLayout, PAGE_H, ROW, SCROLLBAR_W,
     SEPARATOR, TOP,
@@ -49,6 +49,8 @@ pub(crate) struct OptionsState {
     pub(crate) rebinding: Option<&'static str>,
     /// Slider edits waiting for the drag to end; `true` when one needs a rebuild.
     dirty: Option<bool>,
+    /// `GUI_SCALE` preview while its slider is dragged; committed on release.
+    gui_scale_preview: Option<u32>,
     /// Asset/language pack lists of the pack pages.
     packs: packs::PacksState,
 }
@@ -216,6 +218,7 @@ impl GuiState {
         self.options.page = page;
         self.options.search_focus = false;
         self.options.scroll = 0.0;
+        self.options.gui_scale_preview = None;
         self.push(super::Screen::Options);
     }
 
@@ -269,6 +272,7 @@ impl GuiState {
             } as u32;
             if next != ctx.config.gui_scale {
                 ctx.config.gui_scale = next;
+                self.options.gui_scale_preview = None;
                 out.push(Action::ConfigChanged { rebuild: false });
             }
         }
@@ -553,7 +557,16 @@ impl GuiState {
                                 .as_ref()
                                 .is_some_and(|save| save.level.difficulty_lock)
                         });
-                    let changed = enabled && opt.changed(ctx.config, gui_max);
+                    let preview_scale = self
+                        .options
+                        .gui_scale_preview
+                        .unwrap_or(ctx.config.gui_scale);
+                    let changed = enabled
+                        && if *opt == Opt::GuiScale {
+                            preview_scale != 0
+                        } else {
+                            opt.changed(ctx.config, gui_max)
+                        };
                     let reset_x = geo.reset_x;
                     let line_from = label_x + ui.width(&label).min(wx - label_x - 40.0) + 8.0;
                     let line_to = if changed { reset_x - 8.0 } else { wx - 8.0 };
@@ -582,6 +595,9 @@ impl GuiState {
                             ui.consumed = true;
                             ui.clicks += 1;
                             opt.reset(ctx.config);
+                            if *opt == Opt::GuiScale {
+                                self.options.gui_scale_preview = None;
+                            }
                             committed = Some(committed.unwrap_or(false) | opt.rebuild());
                         }
                     }
@@ -610,7 +626,12 @@ impl GuiState {
                     {
                         ui.cursor_icon = winit::window::CursorIcon::Pointer;
                     }
-                    match opt.widget(ctx.config, gui_max) {
+                    let widget = if *opt == Opt::GuiScale {
+                        gui_scale_widget(preview_scale, gui_max)
+                    } else {
+                        opt.widget(ctx.config, gui_max)
+                    };
+                    match widget {
                         Widget::TooltipStyle => {
                             let styles = ui.tooltip_styles;
                             let last = styles.len().saturating_sub(1);
@@ -657,11 +678,21 @@ impl GuiState {
                                 &label
                             };
                             if let Some(nv) = ui.options_slider(wr, label, v, clip, enabled) {
-                                let before = ctx.config.clone();
-                                opt.set_slider(ctx.config, nv, gui_max);
-                                if *ctx.config != before {
-                                    let d = self.options.dirty.get_or_insert(false);
-                                    *d |= opt.rebuild();
+                                if *opt == Opt::GuiScale {
+                                    // Java `applyOnRelease`: preview the knob/label
+                                    // and keep `resolution.setScale` until release.
+                                    let next = gui_scale_from_slider(nv, gui_max);
+                                    self.options.gui_scale_preview = Some(next);
+                                    if next != ctx.config.gui_scale {
+                                        self.options.dirty.get_or_insert(false);
+                                    }
+                                } else {
+                                    let before = ctx.config.clone();
+                                    opt.set_slider(ctx.config, nv, gui_max);
+                                    if *ctx.config != before {
+                                        let d = self.options.dirty.get_or_insert(false);
+                                        *d |= opt.rebuild();
+                                    }
                                 }
                             }
                         }
@@ -757,10 +788,16 @@ impl GuiState {
                 [192, 192, 192, 255],
             );
         }
-        if !ui.dragging()
-            && let Some(rebuild) = self.options.dirty.take()
-        {
-            committed = Some(committed.unwrap_or(false) | rebuild);
+        if !ui.dragging() {
+            if let Some(scale) = self.options.gui_scale_preview.take()
+                && scale != ctx.config.gui_scale
+            {
+                ctx.config.gui_scale = scale;
+                self.options.dirty.get_or_insert(false);
+            }
+            if let Some(rebuild) = self.options.dirty.take() {
+                committed = Some(committed.unwrap_or(false) | rebuild);
+            }
         }
         let mut pack_action = None;
         match pack_event {
@@ -917,6 +954,89 @@ mod tests {
             state.draw(&mut list, 960., 540., &wheel, &mut ctx);
             assert_eq!(ctx.config.gui_scale, 1);
             wheel.alt = false;
+            // `ToggleableOptionComponent.applyOnRelease`: GUI Scale knob/label
+            // preview while dragged; `config.gui_scale` commits once on release.
+            // Other sliders still write through on every drag frame.
+            {
+                let (w, h) = (1280., 720.);
+                let gui_max = crate::gui::max_gui_scale(w, h);
+                assert_eq!(gui_max, 3);
+                let geometry = OptionsLayout::new(w);
+                let slider_x = |pos: f32| geometry.control_x + 4. + pos * (CONTROL_W - 8.);
+                let row_center = |page: Page, opt: Opt| {
+                    let page_rows = super::rows(
+                        &OptionsState {
+                            page,
+                            ..Default::default()
+                        },
+                        false,
+                    );
+                    let i = page_rows
+                        .iter()
+                        .position(|row| matches!(row, Row::Opt(found) if *found == opt))
+                        .unwrap();
+                    TOP + page_rows[..i].iter().map(row_height).sum::<f32>() + 12.
+                };
+                for page in [Page::Accessibility, Page::General] {
+                    ctx.config.gui_scale = 1;
+                    state.options.page = page;
+                    state.options.scroll = 0.;
+                    let y = row_center(page, Opt::GuiScale);
+                    let mut input = UiInput {
+                        mouse: [slider_x(1.0), y],
+                        pressed: true,
+                        down: true,
+                        ..Default::default()
+                    };
+                    state.draw(&mut list, w, h, &input, &mut ctx);
+                    input.pressed = false;
+                    input.mouse[0] = slider_x(0.0);
+                    let actions = state.draw(&mut list, w, h, &input, &mut ctx);
+                    assert_eq!(ctx.config.gui_scale, 1, "{page:?} kept scale while dragged");
+                    assert!(
+                        !actions
+                            .iter()
+                            .any(|a| matches!(a, Action::ConfigChanged { .. })),
+                        "{page:?} deferred ConfigChanged while dragged"
+                    );
+                    input.mouse[0] = slider_x(0.5);
+                    state.draw(&mut list, w, h, &input, &mut ctx);
+                    assert_eq!(ctx.config.gui_scale, 1, "{page:?} kept scale mid-drag");
+                    input.down = false;
+                    input.released = true;
+                    let actions = state.draw(&mut list, w, h, &input, &mut ctx);
+                    assert_eq!(ctx.config.gui_scale, 2, "{page:?} committed on release");
+                    assert!(
+                        actions
+                            .iter()
+                            .any(|a| matches!(a, Action::ConfigChanged { rebuild: false }))
+                    );
+                }
+                ctx.config.gui_scale = 1;
+                ctx.config.fov = 70.;
+                state.options.page = Page::General;
+                state.options.scroll = 0.;
+                let y = row_center(Page::General, Opt::Fov);
+                let mut input = UiInput {
+                    mouse: [slider_x(0.4), y],
+                    pressed: true,
+                    down: true,
+                    ..Default::default()
+                };
+                state.draw(&mut list, w, h, &input, &mut ctx);
+                input.pressed = false;
+                input.mouse[0] = slider_x(1.0);
+                state.draw(&mut list, w, h, &input, &mut ctx);
+                assert_eq!(ctx.config.fov, 130.);
+                input.down = false;
+                input.released = true;
+                state.draw(&mut list, w, h, &input, &mut ctx);
+                assert_eq!(ctx.config.fov, 130.);
+                ctx.config.gui_scale = 1;
+                ctx.config.fov = 70.;
+                state.options.page = Page::General;
+                state.options.scroll = 0.;
+            }
             click.mouse = [957., 300.];
             state.draw(&mut list, 960., 540., &click, &mut ctx);
             click.pressed = false;
