@@ -1629,3 +1629,51 @@ fn clean_reopen_quit_save_does_not_rewrite_region_files() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn immediate_quit_needs_no_pause_checkpoint() -> anyhow::Result<()> {
+    use bta_world::entities::{EntityKind, MobKind};
+    use glam::DVec3;
+
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "ImmediateQuit",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
+    let repaired = ChunkPos { x: 2, z: 0 };
+    sim.world.ensure_chunk(repaired)?;
+    sim.save_dirty_chunks()?;
+    let storage = sim.world.storage.as_ref().unwrap();
+    let mut bad = storage.load_chunk(repaired)?.unwrap();
+    bad.sections[0].as_mut().unwrap().blocks[0] = 0x3ffe;
+    storage.save_chunk(&bad)?;
+    drop(sim);
+
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    sim.world.set_async_eviction(true);
+    let generated = ChunkPos { x: 3, z: 0 };
+    sim.world.ensure_chunks([repaired, generated])?;
+    sim.entities.spawn(
+        EntityKind::Passive(MobKind::Pig),
+        DVec3::new(4., 7., 4.),
+        DVec3::ZERO,
+    );
+    sim.world.set_block(BlockPos { x: 0, y: 8, z: 0 }, STONE, 0);
+    // A press on the first pause frame goes straight to the close worker.
+    sim.save_dirty_chunks()?;
+    drop(sim);
+
+    let storage = WorldStorage::open(&tmp.0)?;
+    let origin = storage.load_chunk(ChunkPos { x: 0, z: 0 })?.unwrap();
+    assert_eq!(origin.get_block(0, 8, 0) & 0x3fff, STONE);
+    assert_eq!(origin.entities.len(), 1);
+    assert_eq!(origin.entities[0].get_string("id"), Some("minecraft:pig"));
+    assert_eq!(
+        storage.load_chunk(repaired)?.unwrap().get_block(0, 0, 0) & 0x3fff,
+        AIR
+    );
+    assert!(storage.load_chunk(generated)?.is_some());
+    Ok(())
+}

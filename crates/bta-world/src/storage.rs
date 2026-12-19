@@ -263,6 +263,14 @@ impl SaveGateInner {
         if regions.is_empty() {
             return Ok(());
         }
+        tracing::debug!(
+            regions = regions.len(),
+            chunks = regions
+                .iter()
+                .map(|(_, chunks)| chunks.len())
+                .sum::<usize>(),
+            "writing region batches"
+        );
         let _guard = self.io.write();
         self.session.check()?;
         let handles: Vec<((i32, i32), RegionHandle, Vec<CompressedChunk>)> = {
@@ -449,8 +457,17 @@ impl SaveGate {
     }
     fn flush(&self) -> io::Result<()> {
         let mut q = self.inner.async_q.lock();
-        while !q.queue.is_empty() || q.in_flight > 0 {
-            self.inner.cv.wait(&mut q);
+        if !q.queue.is_empty() || q.in_flight > 0 {
+            let start = std::time::Instant::now();
+            let queued = q.queue.len();
+            while !q.queue.is_empty() || q.in_flight > 0 {
+                self.inner.cv.wait(&mut q);
+            }
+            tracing::debug!(
+                queued,
+                elapsed_us = start.elapsed().as_micros() as u64,
+                "save queue drained"
+            );
         }
         if let Some(err) = q.last_err.take() {
             return Err(err);
