@@ -142,6 +142,8 @@ impl LiveApp {
         self.audio.stop_music();
         self.audio.stop_music();
         self.session = None;
+        // A new `PlayerLocal` starts with an empty chat log and send history.
+        self.gui.chat.clear_for_session();
         self.launcher.config.extra.remove("show_collision_boxes");
         self.render_distance = render_distance;
         self.ensure_renderer()?;
@@ -416,6 +418,8 @@ impl LiveApp {
             self.update_closed_world_summary(&session);
             self.spawn_close_session(session);
         }
+        // `Minecraft.displayScreen(ScreenMainMenu)` calls `hudIngame.clearChatMessages()`.
+        self.gui.chat.clear_for_session();
         self.gui.stack.clear();
         self.gui.push(Screen::Title);
     }

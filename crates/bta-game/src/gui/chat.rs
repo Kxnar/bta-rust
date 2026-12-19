@@ -196,6 +196,25 @@ impl ChatState {
         }
     }
 
+    /// `HudComponentChat.clearChatMessages`: drop the visible log and dirty the wrap cache.
+    /// Send history stays, matching `KEY_CLEAR_CHAT`.
+    pub(crate) fn clear_messages(&mut self) {
+        self.log.clear();
+        self.visual_lines.clear();
+        self.wrap_key = None;
+        self.scroll = 0.0;
+    }
+
+    /// Leaving a world destroys `PlayerLocal`, so the next session also starts
+    /// with empty send history and a blank input bar.
+    pub(crate) fn clear_for_session(&mut self) {
+        self.clear_messages();
+        self.input.clear();
+        self.history.clear();
+        self.reset_navigation();
+        self.reset_scroll();
+    }
+
     pub(super) fn reset_navigation(&mut self) {
         self.cursor = self.input.len();
         self.hist = None;
@@ -884,5 +903,26 @@ mod tests {
             gui.chat.newer();
             assert_eq!(gui.chat.input, "/");
         }
+    }
+
+    #[test]
+    fn clear_chat_drops_log_and_keeps_send_history() {
+        let mut chat = ChatState::default();
+        chat.push("Seed: 1");
+        chat.history.push("/seed".into());
+        chat.input = "draft".into();
+        chat.visual_lines.push(("Seed: 1".into(), Instant::now()));
+        chat.wrap_key = Some((216.0, bta_assets::FontChoice::default()));
+        chat.scroll = 4.0;
+        chat.clear_messages();
+        assert!(chat.log.is_empty());
+        assert!(chat.visual_lines.is_empty());
+        assert_eq!(chat.wrap_key, None);
+        assert_eq!(chat.scroll, 0.0);
+        assert_eq!(chat.history, ["/seed"]);
+        assert_eq!(chat.input, "draft");
+        chat.clear_for_session();
+        assert!(chat.history.is_empty());
+        assert!(chat.input.is_empty());
     }
 }

@@ -312,7 +312,7 @@ impl LiveApp {
                         Some("options.showItemDebugInfo"),
                         false,
                     ),
-                    "clear_chat" => self.gui.chat.log.clear(),
+                    "clear_chat" => self.gui.chat.clear_messages(),
                     "debug_texture_atlas" => self.gui.push(Screen::TextureViewer),
                     "debug_texture_layer" => self.gui.debug_viewers.next_texture_layer(),
                     "debug_reload_chunks" => {
