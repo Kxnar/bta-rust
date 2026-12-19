@@ -1601,7 +1601,10 @@ fn clean_reopen_quit_save_does_not_rewrite_region_files() -> anyhow::Result<()> 
         assert!(!dirty, "saved chunk {p:?} should load clean");
     }
     let before = region_snapshot(&tmp.0)?;
-    assert!(!before.is_empty(), "expected region files before clean quit save");
+    assert!(
+        !before.is_empty(),
+        "expected region files before clean quit save"
+    );
     reopened.save_dirty_chunks()?;
     let after = region_snapshot(&tmp.0)?;
     assert_eq!(before, after, "clean quit save rewrote region files");

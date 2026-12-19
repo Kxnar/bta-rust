@@ -422,12 +422,7 @@ impl LiveApp {
             None => self.last_extra.clone().unwrap_or_default(),
         };
         if photo {
-            apply_photo_effects(
-                &mut sample.effects,
-                &self.gui.photo,
-                h as f32,
-                alpha as f32,
-            );
+            apply_photo_effects(&mut sample.effects, &self.gui.photo, h as f32, alpha as f32);
         }
         if sampled_now {
             if need_screenshot_sample {
@@ -830,7 +825,10 @@ impl LiveApp {
 }
 
 /// Writes the Photo Mode preview clock into the live simulation.
-fn write_photo_clock(sim: &mut bta_world::Sim, photo: &mut crate::gui::photo::PhotoState) -> SeasonState {
+fn write_photo_clock(
+    sim: &mut bta_world::Sim,
+    photo: &mut crate::gui::photo::PhotoState,
+) -> SeasonState {
     let original = photo.remember_season(sim.seasons);
     let preview = photo.render_season(original);
     if sim.seasons != preview {

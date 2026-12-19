@@ -1,5 +1,5 @@
-use anyhow::{ensure, Context, Result};
-use bta_assets::{paths, PreparedAssets};
+use anyhow::{Context, Result, ensure};
+use bta_assets::{PreparedAssets, paths};
 use bta_render::{BtaRenderer, Frame, FrameCamera, RendererConfig, UiDrawList};
 use bta_world::{BlockTable, ChunkPos, World, WorldType};
 use glam::{DVec3, Vec3};
@@ -216,8 +216,8 @@ fn fixture_section() -> bta_world::SectionNeighborhood {
 }
 
 fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
-    use bta_render::{mesher::mesh_section, MeshOptions};
-    use bta_world::{ids::*, ChunkSection};
+    use bta_render::{MeshOptions, mesher::mesh_section};
+    use bta_world::{ChunkSection, ids::*};
     let mut n = fixture_section();
     let mut s = ChunkSection::new(0);
     s.sky_light.fill(0xff);
@@ -296,10 +296,11 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
         (2.0001, 0.9999),
         (1.9999, 1.0001),
     ] {
-        assert!(m
-            .custom_translucent
-            .iter()
-            .any(|v| { (v.pos[0] - x).abs() < 1e-6 && (v.pos[2] - z).abs() < 1e-6 }));
+        assert!(
+            m.custom_translucent
+                .iter()
+                .any(|v| { (v.pos[0] - x).abs() < 1e-6 && (v.pos[2] - z).abs() < 1e-6 })
+        );
     }
     let tops: Vec<f32> = m
         .custom_translucent
@@ -422,7 +423,7 @@ fn check_material_masks(
     assets: &PreparedAssets,
     blocks: &BlockTable,
 ) -> Result<()> {
-    use bta_world::{ids::GRASS, lighting::LightmapHelper, ChunkData, ChunkSection, SectionPos};
+    use bta_world::{ChunkData, ChunkSection, SectionPos, ids::GRASS, lighting::LightmapHelper};
     let ore = assets
         .block_by_name("minecraft:block/ore_nethercoal_basalt")
         .context("missing nethercoal basalt fixture")?;
@@ -503,8 +504,8 @@ fn check_material_masks(
 /// (1 - source_alpha). This exercises the translucent/depth pipeline on the GPU.
 fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
     use bta_world::{
-        ids::{FLUID_WATER_STILL, SAND, STONE},
         ChunkData, ChunkSection,
+        ids::{FLUID_WATER_STILL, SAND, STONE},
     };
     let mut sample = |bed, wet, gamma| -> Result<[u8; 3]> {
         let mut chunk = ChunkData::default();
@@ -584,9 +585,11 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
     let gui = &assets.gui_sprites;
     assert!(gui.title_backgrounds.len() >= 33);
     renderer.set_title_backdrop(32)?;
-    assert!(renderer
-        .set_title_backdrop(gui.title_backgrounds.len())
-        .is_err());
+    assert!(
+        renderer
+            .set_title_backdrop(gui.title_backgrounds.len())
+            .is_err()
+    );
     let mut ui = UiDrawList::new();
     ui.sprite(UiSprite::TitleBackdrop, 0., 0., 1280., 720., [255; 4]);
     renderer.render_frame(&frame, &ui)?;
@@ -657,9 +660,9 @@ fn capture_parity(
 ) -> Result<()> {
     use bta_render::{FrameWorld, UiSprite};
     use bta_world::{
+        BlockPos,
         entities::{Entities, EntityKind, MobKind},
         ids::{GRASS, TORCH_COAL},
-        BlockPos,
     };
     let mut frame = view.clone();
     frame.world.season.time = 9800;
@@ -1621,8 +1624,8 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         assert_eq!(stats.drawn_quads, 0);
     }
     {
-        use bta_render::{mesher::mesh_section, MeshOptions};
-        use bta_world::{physics::selection_bounds_at, BlockPos, ChunkSection};
+        use bta_render::{MeshOptions, mesher::mesh_section};
+        use bta_world::{BlockPos, ChunkSection, physics::selection_bounds_at};
         if paths::current_cache_dir(&paths::version_root()).is_none() {
             return Ok(());
         }
@@ -1758,7 +1761,7 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
 #[test]
 #[ignore = "disposable save and headless Vulkan map comparison"]
 fn held_map_pages() -> Result<()> {
-    use bta_world::{sim::maps::MAP, InputFrame, ItemStack, Sim};
+    use bta_world::{InputFrame, ItemStack, Sim, sim::maps::MAP};
     let assets = Arc::new(PreparedAssets::load_default()?);
     let mut renderer = BtaRenderer::new_headless(
         assets,
@@ -1908,12 +1911,13 @@ fn held_map_pages() -> Result<()> {
     })?;
     assert!(sim.held_map().is_none());
     assert_eq!(sim.inventory.held().unwrap().count, 1);
-    assert!(sim
-        .inventory
-        .slots
-        .iter()
-        .flatten()
-        .any(|s| s.id == MAP && s.meta == 1 && s.data.get().contains_key("initialized")));
+    assert!(
+        sim.inventory
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.id == MAP && s.meta == 1 && s.data.get().contains_key("initialized"))
+    );
     Ok(())
 }
 

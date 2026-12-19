@@ -407,8 +407,8 @@ impl LiveApp {
     pub(super) fn quit_to_title(&mut self) {
         let start = Instant::now();
         tracing::info!("returning to title");
-        let music_start = Instant::now();
         self.restore_photo_clock();
+        let music_start = Instant::now();
         self.audio.stop_music();
         let music_ms = app::ms_since(music_start);
         self.launcher.config.extra.remove("show_collision_boxes");

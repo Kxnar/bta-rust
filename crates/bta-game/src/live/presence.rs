@@ -339,10 +339,14 @@ mod tests {
 
         // Seed throttle window directly so this unit test never touches IPC.
         presence.next = Some(t0 + UPDATE_INTERVAL);
-        presence.publish_with(true, t0 + UPDATE_INTERVAL - Duration::from_millis(1), || {
-            calls += 1;
-            forest()
-        });
+        presence.publish_with(
+            true,
+            t0 + UPDATE_INTERVAL - Duration::from_millis(1),
+            || {
+                calls += 1;
+                forest()
+            },
+        );
         assert_eq!(calls, 0);
         assert_eq!(presence.next, Some(t0 + UPDATE_INTERVAL));
 
