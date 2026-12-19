@@ -1369,8 +1369,7 @@ impl Sim {
             self.player.velocity,
             &mut events,
         );
-        let smoke = std::mem::take(&mut self.entities.cart_smoke);
-        for position in smoke {
+        for position in self.entities.cart_smoke.drain(..) {
             self.particle(ParticleKind::LargeSmoke, position);
         }
         if let Some(id) = sneaking_cart

@@ -237,7 +237,7 @@ impl Entity<WorldEntityKind> {
             // EntityMinecart.motionIteration burns fuel and emits smoke after
             // cart collisions, including when Fuel is missing or already zero.
             if did_furnace_push && self.rng.next_int_bounded(4) == 0 {
-                let fuel = self.cart_fuel() - 1;
+                let fuel = self.cart_fuel().wrapping_sub(1);
                 self.original.insert("Fuel".into(), Tag::Int(fuel));
                 if fuel < 0 {
                     self.original.remove("PushX");
@@ -674,22 +674,22 @@ impl Entities {
         let pig_seat = |position| (position + DVec3::Y * (PIG_RIDE_HEIGHT + riding_height), 0.0);
         let mut seat = None;
         self.boat_indices.clear();
-        for index in 0..self.extra.len() {
-            if self.extra[index].state.kind == WorldEntityKind::Boat && self.boat_indices.is_empty()
+        let mut extra = std::mem::take(&mut self.extra);
+        for index in 0..extra.len() {
+            if extra[index].state.kind == WorldEntityKind::Boat && self.boat_indices.is_empty()
             {
                 self.boat_indices.extend(
-                    (index..self.extra.len())
-                        .filter(|&i| self.extra[i].state.kind == WorldEntityKind::Boat),
+                    (index..extra.len())
+                        .filter(|&i| extra[i].state.kind == WorldEntityKind::Boat),
                 );
             }
-            let (before, rest) = self.extra.split_at_mut(index);
+            let (before, rest) = extra.split_at_mut(index);
             let (e, after) = rest.split_first_mut().unwrap();
             if e.asleep || !w.has_chunk(crate::sim::column(e.state.position)) {
                 continue;
             }
             let mounted = rider == Some(e.state.id);
             let previous_yaw = e.state.yaw;
-            let mut cart_smoke = Vec::new();
             if matches!(
                 e.state.kind,
                 WorldEntityKind::Boat | WorldEntityKind::Minecart
@@ -745,7 +745,7 @@ impl Entities {
                             .contains_key(&e.state.id)
                             .then_some(DVec3::ZERO)
                     };
-                    e.cart(w, rider_velocity, before, after, &mut cart_smoke);
+                    e.cart(w, rider_velocity, before, after, &mut self.cart_smoke);
                 }
                 WorldEntityKind::Mob(MobSpecies::Pig) if mounted => {
                     seat = Some(pig_seat(e.state.position));
@@ -753,7 +753,6 @@ impl Entities {
                 }
                 _ => continue,
             }
-            self.cart_smoke.append(&mut cart_smoke);
             if mounted {
                 let mut position =
                     e.state.position + DVec3::Y * (VEHICLE_RIDE_HEIGHT + riding_height);
@@ -764,6 +763,7 @@ impl Entities {
                 seat = Some((position, e.state.yaw - previous_yaw));
             }
         }
+        self.extra = extra;
         if let Some(e) = self.list.iter().find(|e| rider == Some(e.state.id)) {
             seat = Some(pig_seat(e.state.position));
         }
