@@ -28,6 +28,8 @@ pub(crate) struct PhotoState {
     pub(crate) show_player: bool,
     pub(crate) screenshot_pending: bool,
     preview_clock: bool,
+    /// World time captured when Photo Mode opened (`ScreenPhotoMode.originalTOD`).
+    pub(crate) original_season: Option<SeasonState>,
     goal: PhotoCamera,
     current: PhotoCamera,
     previous: PhotoCamera,
@@ -91,6 +93,7 @@ impl Default for PhotoState {
             show_player: true,
             screenshot_pending: false,
             preview_clock: false,
+            original_season: None,
             goal: camera,
             current: camera,
             previous: camera,
@@ -213,7 +216,12 @@ impl PhotoState {
         (self.time > 0.0).then_some((24000.0 * f64::from(self.time)) as i64)
     }
 
+    pub(crate) fn remember_season(&mut self, original: SeasonState) -> SeasonState {
+        *self.original_season.get_or_insert(original)
+    }
+
     pub(crate) fn render_season(&self, original: SeasonState) -> SeasonState {
+        let original = self.original_season.unwrap_or(original);
         if !self.preview_clock {
             return original;
         }
@@ -483,6 +491,24 @@ mod tests {
             p.season = 0;
             assert_eq!(p.render_season(original).time, 9_014);
             assert_eq!(PhotoState::default().render_season(original), original);
+            p.remember_season(original);
+            p.time = 0.25;
+            assert_eq!(p.render_season(SeasonState::new(0)).time, 6_014);
+        }
+        {
+            let mut fx = bta_render::FrameEffects::default();
+            let mut p = PhotoState::default();
+            p.cycle_shader(false);
+            p.cycle_shader(false);
+            p.intensity = 0.4;
+            fx.photo_shader = p.shader;
+            fx.photo_intensity = p.intensity;
+            assert_eq!(p.shader_name(), "SILHOUETTE");
+            assert_eq!(fx.photo_shader, 2);
+            assert!((fx.photo_intensity - 0.4).abs() < f32::EPSILON);
+            p.cycle_shader(true);
+            fx.photo_shader = p.shader;
+            assert_eq!(fx.photo_shader, 0, "NONE disables the photo pass");
         }
         {
             use std::time::Duration;

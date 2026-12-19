@@ -132,6 +132,9 @@ impl LiveApp {
         let quick_chunks = self.focused && self.held("load_chunks_quickly");
         self.zoom.set_active(zoom_held);
         let zoom = self.zoom;
+        if !self.gui.photo_active() {
+            self.restore_photo_clock();
+        }
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
@@ -144,10 +147,12 @@ impl LiveApp {
         let immersive = self.launcher.config.immersive_mode;
         let photo = self.gui.photo_active();
         let photo_screenshot = photo && std::mem::take(&mut self.gui.photo.screenshot_pending);
-        let photo_season = self
-            .session
-            .as_ref()
-            .and_then(|s| photo.then(|| self.gui.photo.render_season(s.sim.seasons)));
+        let photo_season = self.session.as_ref().and_then(|s| {
+            photo.then(|| {
+                let original = self.gui.photo.original_season.unwrap_or(s.sim.seasons);
+                self.gui.photo.render_season(original)
+            })
+        });
         let photo_camera = photo.then(|| self.gui.photo.camera(alpha as f32));
         let world_overlays = !photo
             && !matches!(
@@ -270,6 +275,8 @@ impl LiveApp {
                 .flatten();
             if let Some(camera) = photo_camera {
                 e.photo_ortho = Some(camera.ortho(h as f32));
+                e.photo_shader = self.gui.photo.shader;
+                e.photo_intensity = self.gui.photo.intensity;
                 if self.gui.photo.show_player {
                     e.third_person_player = e.preview_player.clone();
                 }
@@ -312,53 +319,66 @@ impl LiveApp {
         let hud_select_down = self.held("hud_select");
         let hud_fast_down = self.held("hud_nudge_fast");
         let description_down = self.held("description");
-        let Some(renderer) = &mut self.renderer else {
-            return Ok(());
+        let actions = {
+            let Some(renderer) = &mut self.renderer else {
+                return Ok(());
+            };
+            renderer.set_font(if self.gui.top() == Some(&Screen::Console) {
+                bta_assets::FontChoice::Monospace
+            } else {
+                self.launcher.config.font_choice()
+            });
+            let icon_world = self.session.as_ref().map(|s| &s.sim.world);
+            let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
+            let measure = |t: &str| renderer.measure_text(t, 1.0);
+            let shift =
+                self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+            let ctrl = self.keys.contains(&KeyCode::ControlLeft)
+                || self.keys.contains(&KeyCode::ControlRight);
+            self.input.shift = shift;
+            self.input.ctrl = ctrl;
+            self.input.alt =
+                self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
+            self.input.space = self.keys.contains(&KeyCode::Space);
+            self.input.description = description_down;
+            self.input.hud_select_down = hud_select_down;
+            self.input.hud_fast_down = hud_fast_down;
+            self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
+            let subtitles = self.audio.subtitles();
+            let mut ctx = GuiContext {
+                config: &mut self.launcher.config,
+                sim: self.session.as_ref().map(|s| &s.sim),
+                third_person: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.fx.camera.is_third_person()),
+                assets: &self.assets,
+                subtitles: &subtitles,
+                controllers: &self.controllers.snapshots,
+                icon: &icon,
+                measure: &measure,
+                info: &self.info,
+                debug: Some(&debug),
+                preparing: self.preparing.is_some(),
+            };
+            if photo {
+                self.gui.photo.advance_camera(now);
+            }
+            self.gui
+                .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx)
         };
-        renderer.set_font(if self.gui.top() == Some(&Screen::Console) {
-            bta_assets::FontChoice::Monospace
-        } else {
-            self.launcher.config.font_choice()
-        });
-        let icon_world = self.session.as_ref().map(|s| &s.sim.world);
-        let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
-        let measure = |t: &str| renderer.measure_text(t, 1.0);
-        let shift =
-            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-        let ctrl =
-            self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
-        self.input.shift = shift;
-        self.input.ctrl = ctrl;
-        self.input.alt =
-            self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
-        self.input.space = self.keys.contains(&KeyCode::Space);
-        self.input.description = description_down;
-        self.input.hud_select_down = hud_select_down;
-        self.input.hud_fast_down = hud_fast_down;
-        self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
-        let subtitles = self.audio.subtitles();
-        let mut ctx = GuiContext {
-            config: &mut self.launcher.config,
-            sim: self.session.as_ref().map(|s| &s.sim),
-            third_person: self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.fx.camera.is_third_person()),
-            assets: &self.assets,
-            subtitles: &subtitles,
-            controllers: &self.controllers.snapshots,
-            icon: &icon,
-            measure: &measure,
-            info: &self.info,
-            debug: Some(&debug),
-            preparing: self.preparing.is_some(),
-        };
+        let photo = self.gui.photo_active();
         if photo {
-            self.gui.photo.advance_camera(now);
+            self.apply_photo_clock();
+        } else {
+            self.restore_photo_clock();
         }
-        let actions = self
-            .gui
-            .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx);
+        let photo_season = self.session.as_ref().and_then(|s| {
+            photo.then(|| {
+                let original = self.gui.photo.original_season.unwrap_or(s.sim.seasons);
+                self.gui.photo.render_season(original)
+            })
+        });
         if self.gui.top().is_some()
             && let Some(window) = &self.window
         {
@@ -398,17 +418,23 @@ impl LiveApp {
         }
         let need_screenshot_sample =
             self.screenshot == Some(super::panorama::Capture::Normal) || photo_screenshot;
-        let sample = match extra {
-            Some(sample) => {
-                if need_screenshot_sample {
-                    self.last_extra = Some(sample.clone());
-                } else {
-                    self.last_extra = None;
-                }
-                sample
-            }
+        let sampled_now = extra.is_some();
+        let mut sample = match extra {
+            Some(sample) => sample,
             None => self.last_extra.clone().unwrap_or_default(),
         };
+        if photo {
+            sample.effects.photo_shader = self.gui.photo.shader;
+            sample.effects.photo_intensity = self.gui.photo.intensity;
+            sample.effects.photo_ortho = Some(self.gui.photo.camera(alpha as f32).ortho(h as f32));
+        }
+        if sampled_now {
+            if need_screenshot_sample {
+                self.last_extra = Some(sample.clone());
+            } else {
+                self.last_extra = None;
+            }
+        }
         let mut frame = match &self.session {
             Some(s) => {
                 let mut frame = sample.world_frame(input, &s.sim, self.render_distance, show_hand);
@@ -751,7 +777,52 @@ fn apply_photo_season(
 ) {
     frame.world.season = season;
     frame.world.atmosphere = Some(sim.atmosphere_at(season, distance));
+    // Photo Mode lightmaps use unsmoothed `World.skyDarken` (`LightmapHelper.generateGrayLightmap`).
+    let sky_darkness = sim.sky_darkness_at(season, 1.);
+    frame.world.lightmap_sky_darkness = Some(sky_darkness);
+    frame.world.smoothed_sky_darkness = Some(f32::from(sky_darkness));
+    frame.world.ambient_light = Some([
+        season.ambient_brightness(frame.world.partial_tick),
+        season.ambient_brightness(1.),
+    ]);
     frame.effects.sky_darkness = Some(sim.sky_darkness_at(season, frame.world.partial_tick));
+}
+
+impl LiveApp {
+    /// `ScreenPhotoMode` writes the preview clock with `setWorldTimeUpdateTicks` +
+    /// `updateSeasonAndLight` so sky, fog and lighting change on the same frame.
+    fn apply_photo_clock(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let original = self.gui.photo.remember_season(session.sim.seasons);
+        let preview = self.gui.photo.render_season(original);
+        if session.sim.seasons != preview {
+            session.sim.seasons = preview;
+            session.sim.settle_sky_darkness();
+            session.sim.settle_fog_brightness();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_season(preview);
+        }
+    }
+
+    /// `ScreenPhotoMode.removed`: restore `originalTOD` and refresh season lighting.
+    fn restore_photo_clock(&mut self) {
+        let Some(original) = self.gui.photo.original_season.take() else {
+            return;
+        };
+        if let Some(session) = &mut self.session
+            && session.sim.seasons != original
+        {
+            session.sim.seasons = original;
+            session.sim.settle_sky_darkness();
+            session.sim.settle_fog_brightness();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_season(original);
+        }
+    }
 }
 
 /// Per-frame option state: `MIPMAP_LEVELS`/`MIPMAP_TYPE`, and `MOB_VARIANTS`

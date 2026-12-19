@@ -2013,3 +2013,90 @@ fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn photo_mode_outline2_and_sepia_captures() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (320, 180);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width,
+            height,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(1, WorldType::Flat);
+    world.ensure_chunk(ChunkPos::default())?;
+    let camera = FrameCamera {
+        camera_pos: DVec3::new(8.0, 18.0, 8.0),
+        forward: Vec3::new(0.0, -0.6, -0.8).normalize(),
+        ..Default::default()
+    };
+    renderer.flush_all_meshes(&mut world, camera.camera_pos)?;
+    let mut frame = Frame {
+        camera,
+        world: bta_render::FrameWorld {
+            source: Some(&world),
+            season: bta_world::SeasonState::new(6000),
+            ..Default::default()
+        },
+        effects: bta_render::FrameEffects {
+            photo_ortho: Some(bta_render::OrthoCamera {
+                half_height: 16.0,
+                fog_multiplier: 1.0,
+            }),
+            ..Default::default()
+        },
+    };
+    let mut ui = UiDrawList::new();
+    ui.rect([4.0, 4.0, 12.0, 12.0], [235, 43, 28, 255]);
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    frame.effects.photo_shader = 6;
+    frame.effects.photo_intensity = 1.0;
+    renderer.render_frame(&frame, &ui)?;
+    let outline = renderer.capture_offscreen_rgba()?.2;
+    let mut white = 0usize;
+    let mut dark = 0usize;
+    for px in outline.as_chunks::<4>().0 {
+        if px[0] > 240 && px[1] > 240 && px[2] > 240 {
+            white += 1;
+        }
+        if px[0] < 16 && px[1] < 16 && px[2] < 16 {
+            dark += 1;
+        }
+    }
+    assert!(
+        white > 1_000 && dark > 50,
+        "OUTLINE2 should draw Java's white field with dark edges, white={white} dark={dark}"
+    );
+    frame.effects.photo_shader = 8;
+    renderer.render_frame(&frame, &ui)?;
+    let sepia = renderer.capture_offscreen_rgba()?.2;
+    assert_ne!(baseline, sepia, "SEPIA must change the world image");
+    let mut sepia_r = 0u64;
+    let mut sepia_b = 0u64;
+    for px in sepia.as_chunks::<4>().0 {
+        sepia_r += u64::from(px[0]);
+        sepia_b += u64::from(px[2]);
+    }
+    assert!(sepia_r > sepia_b, "SEPIA should warm the capture");
+    let hud = (8 * width as usize + 8) * 4;
+    assert_eq!(
+        baseline[hud..hud + 4],
+        sepia[hud..hud + 4],
+        "photo shaders run before the HUD"
+    );
+    frame.effects.photo_shader = 0;
+    renderer.render_frame(&frame, &ui)?;
+    let none = renderer.capture_offscreen_rgba()?.2;
+    assert_eq!(baseline, none, "NONE disables the photo pass");
+    Ok(())
+}

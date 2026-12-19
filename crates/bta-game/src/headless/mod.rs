@@ -206,6 +206,8 @@ pub(crate) fn render_view(
         let p = crate::gui::photo::PhotoState::default().camera(0.0);
         view = app::photo_view(sim, p);
         extra.photo_ortho = Some(p.ortho(renderer.gpu.dimensions().1 as f32));
+        extra.photo_shader = 0;
+        extra.photo_intensity = 1.0;
         extra.third_person_player = extra.preview_player.clone();
         show_hand = false;
     }
