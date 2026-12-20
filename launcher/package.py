@@ -104,6 +104,9 @@ def main():
     for path, alias in [(Path.home(), "home"), (ROOT, "bta-rust")]:
         flags.append(f"--remap-path-prefix={path}={alias}")
     os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    if MAC:
+        # Use the same path remapping for tests and packaging to reuse compiled dependencies.
+        run("cargo", "test", "--release", "--locked", "--manifest-path", LAUNCHER / "Cargo.toml")
     run("cargo", "build", "--release", "--locked", "--bin", "bta-rust")
     payload = OUT / "game.zip"
     with tempfile.TemporaryDirectory(dir=OUT) as work:

@@ -150,7 +150,6 @@ jobs:
           workspaces: |
             . -> target
             launcher -> target
-      - run: cargo test --release --locked --manifest-path launcher/Cargo.toml
       - run: python3 launcher/package.py
       - name: Verify the extracted app and runtime
         run: |
@@ -160,7 +159,7 @@ jobs:
           cd "$dest/BTA Rust.app"
           codesign --verify --deep --strict .
           for binary in Contents/MacOS/{bta-launcher,bta-rust} Contents/Resources/runtime/bin/{java,javac}; do
-            lipo -verify_arch "${{ matrix.arch }}" "$binary"
+            lipo "$binary" -verify_arch "${{ matrix.arch }}"
             "$binary" --version
           done
       - uses: actions/upload-artifact@v4

@@ -1,4 +1,4 @@
-# Building the Windows and Linux launchers
+# Building the desktop launcher
 
 The launcher has its own GPUI workspace. Build on the target OS with stable
 Rust, Python 3 and a JDK 21 with JAVA_HOME set. Windows x64 requires MSVC and
@@ -12,11 +12,11 @@ cargo test --manifest-path launcher/Cargo.toml --release --locked
 python launcher/package.py
 ```
 
-Use `python3` on Linux. Give players only `target/windows/BTA-Rust-Launcher.exe`
-or `target/linux/BTA-Rust-Launcher.AppImage`. A plain Cargo build is for UI work
+Use `python3` on Linux and macOS. Distribute `target/windows/BTA-Rust-Launcher.exe`,
+`target/linux/BTA-Rust-Launcher.AppImage` or the matching ZIP under `target/macos/`. A plain Cargo build is for UI work
 and tests. The package script includes the game and uses jlink to bundle the Java
 tools, modules and legal notices. The Linux build verifies the pinned AppImage
-runtime and includes the X11 keyboard bridge. Both launchers embed nine landscapes.
+runtime and includes the X11 keyboard bridge. All launchers embed nine landscapes.
 On first use the launcher loads the original header logo
 from the BTA website and caches it locally after checking the file's SHA-256.
 If unavailable, the landscape alone is displayed.
