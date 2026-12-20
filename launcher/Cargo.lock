@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "bta-launcher"
-version = "8.0.1-b11"
+version = "8.0.1-b12"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",

@@ -1,7 +1,9 @@
-"""Build the Windows executable or Linux AppImage from locked Rust sources and a JDK 21."""
+"""Build the Windows executable, macOS app or Linux AppImage from locked Rust sources and a JDK 21."""
 import hashlib
 import os
 import platform
+import plistlib
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -12,7 +14,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = sys.platform == "linux"
-OUT = ROOT / "target" / ("linux" if LINUX else "windows")
+MAC = sys.platform == "darwin"
+OUT = ROOT / "target" / ("macos" if MAC else "linux" if LINUX else "windows")
 LAUNCHER = ROOT / "launcher"
 
 
@@ -61,8 +64,37 @@ def appimage(app):
     return output
 
 
+def macos(java):
+    app = java.parent / "BTA Rust.app"
+    binaries = app / "Contents/MacOS"
+    resources = app / "Contents/Resources"
+    binaries.mkdir(parents=True)
+    resources.mkdir()
+    java.rename(resources / "runtime")
+    build_launcher()
+    shutil.copy2(LAUNCHER / "target/release/bta-launcher", binaries)
+    shutil.copy2(ROOT / "target/release/bta-rust", binaries)
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        shutil.copy2(ROOT / name, resources)
+    version = re.search(r'^version = "(.*)"', (LAUNCHER / "Cargo.toml").read_text(), re.M)[1]
+    target, beta = version.split("-b")
+    info = dict(CFBundleName="BTA Rust", CFBundleExecutable="bta-launcher",
+                CFBundleIdentifier="io.github.kxnar.bta-rust", CFBundlePackageType="APPL",
+                CFBundleShortVersionString=target, CFBundleVersion=beta,
+                NSHighResolutionCapable=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    run("codesign", "--force", "--sign", "-", binaries / "bta-rust")
+    run("codesign", "--force", "--sign", "-", app)
+    output = OUT / f"BTA-Rust-Launcher-macOS-{platform.machine()}.zip"
+    run("ditto", "-c", "-k", "--keepParent", app, output)
+    return output
+
+
 def main():
-    if sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64"):
+    if MAC:
+        if platform.machine() not in ("arm64", "x86_64"):
+            raise SystemExit("Build on Apple Silicon or Intel macOS")
+    elif sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64"):
         raise SystemExit("Build on x86-64 Linux or Windows")
     OUT.mkdir(parents=True, exist_ok=True)
     jdk = Path(os.environ["JAVA_HOME"])
@@ -76,12 +108,12 @@ def main():
     payload = OUT / "game.zip"
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         java = Path(work) / "runtime"
-        run(jdk / ("bin/jlink" if LINUX else "bin/jlink.exe"), "--add-modules",
+        run(jdk / ("bin/jlink" if os.name != "nt" else "bin/jlink.exe"), "--add-modules",
             "jdk.compiler,jdk.zipfs,jdk.unsupported,java.desktop,java.management,"
             "java.naming,java.sql,java.instrument,jdk.crypto.ec,jdk.management",
             "--strip-debug", "--no-header-files", "--no-man-pages", "--output", java)
-        if LINUX:
-            image = appimage(Path(work))
+        if LINUX or MAC:
+            image = macos(java) if MAC else appimage(Path(work))
             print(f"{image} ({image.stat().st_size / 1024 ** 2:.1f} MiB)")
             return
         with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:

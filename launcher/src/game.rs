@@ -75,6 +75,12 @@ fn unpack(home: &Path, payload: &[u8]) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn runtime(dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let dir = dir.join("../Resources");
+    dir.join("runtime")
+}
+
 fn game(dir: &Path, home: &Path, source: &prism::Client) -> Result<Command> {
     let mut command = Command::new(dir.join(format!("bta-rust{}", std::env::consts::EXE_SUFFIX)));
     #[cfg(windows)]
@@ -92,7 +98,7 @@ fn game(dir: &Path, home: &Path, source: &prism::Client) -> Result<Command> {
     let log = File::create(home.join("game.log"))?;
     command
         .current_dir(home)
-        .env("JAVA_HOME", dir.join("runtime"))
+        .env("JAVA_HOME", runtime(dir))
         .env("XDG_CACHE_HOME", cache)
         .stdin(Stdio::null())
         .stderr(log.try_clone()?)
@@ -121,13 +127,14 @@ pub(super) fn play(selected: Option<PathBuf>, events: &Sender<Event>) -> Result<
     };
     #[cfg(windows)]
     let dir = unpack(&root, GAME)?;
-    // AppRun, the game and jlink runtime live together in the mounted AppImage.
-    #[cfg(target_os = "linux")]
+    // The AppImage and macOS bundle include the game beside the launcher.
+    #[cfg(unix)]
     let dir = {
         let exe = std::env::current_exe()?;
-        let dir = exe.parent().context("AppImage directory")?;
-        for file in ["bta-rust", "runtime/bin/java", "runtime/bin/javac"] {
-            ensure!(dir.join(file).is_file(), "missing {file}");
+        let dir = exe.parent().context("launcher directory")?;
+        ensure!(dir.join("bta-rust").is_file(), "missing game");
+        for file in ["bin/java", "bin/javac"] {
+            ensure!(runtime(dir).join(file).is_file(), "missing {file}");
         }
         dir.to_owned()
     };

@@ -11,6 +11,16 @@ Better than Adventure! 8.0.1 rewritten in Rust.
 1. Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher/MultiMC.
 2. Open **BTA-Rust-Launcher.exe** and click **Play**. the first launch will take a little longer
 
+## macOS
+
+[Apple Silicon](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher-macOS-arm64.zip) · [Intel](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher-macOS-x86_64.zip)
+
+1. Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher or MultiMC.
+2. Unzip the download and drag **BTA Rust** to Applications. Java is included.
+3. Open **BTA Rust** and click **Play**. The app is ad hoc signed and has no Apple notarization. macOS may block the first launch.
+
+For updates, choose **Download update**, unzip the file shown in Finder and replace the app in Applications.
+
 ## Linux
 
 1. Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher/MultiMC.

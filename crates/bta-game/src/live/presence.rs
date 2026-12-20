@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn presence_state_uses_native_biome_and_weather_labels() {
         assert_eq!(UPDATE_INTERVAL, Duration::from_millis(4096));
-        assert!(!AVAILABLE);
+        const { assert!(!AVAILABLE) };
         assert!(matches!(scene(None, false), Scene::Menu));
         assert_eq!(
             world_state(0, Some("minecraft:overworld.birch_forest"), Weather::Rain),

@@ -140,7 +140,7 @@ pub(super) fn find(
         roots.push(user.join(".local/share/PrismLauncher"));
         roots.push(flatpak_root(&user));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let executable = env::current_exe().ok();
     #[cfg(target_os = "linux")]
     let executable = env::var_os("APPIMAGE")

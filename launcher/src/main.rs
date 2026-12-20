@@ -64,7 +64,11 @@ fn png(bytes: &[u8]) -> Arc<Image> {
 
 fn footer_update_label(available: bool, checking: bool, checked: bool) -> &'static str {
     if available {
-        "Update now"
+        if cfg!(target_os = "macos") {
+            "Download update"
+        } else {
+            "Update now"
+        }
     } else if checking {
         "Checking…"
     } else if checked {
@@ -617,6 +621,8 @@ impl Render for Launcher {
             .flex_col()
             .font_family(if cfg!(windows) {
                 "Segoe UI"
+            } else if cfg!(target_os = "macos") {
+                ".SystemUIFont"
             } else {
                 "Noto Sans"
             })
@@ -630,7 +636,7 @@ impl Render for Launcher {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--version")
@@ -767,8 +773,13 @@ mod tests {
         assert!(checked);
         assert!(available.is_some());
         assert!(panel.is_none());
-        assert_eq!(label, "Update now");
-        assert_eq!(footer_update_label(true, true, true), "Update now");
+        let expected = if cfg!(target_os = "macos") {
+            "Download update"
+        } else {
+            "Update now"
+        };
+        assert_eq!(label, expected);
+        assert_eq!(footer_update_label(true, true, true), expected);
         assert_eq!(footer_update_label(false, true, true), "Checking…");
         assert_eq!(footer_update_label(false, false, true), "Up to date");
         assert_eq!(

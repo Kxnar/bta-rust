@@ -28,7 +28,9 @@ copies. Linux also checks the [Flatpak data folder](https://prismlauncher.org/wi
 Windows checks common installation paths and registry entries. If those fail,
 it checks Prism shortcuts on the desktop and Start menu, running Prism processes
 (including `-d` and `--dir`), then the client file in Downloads. It skips whole-drive
-searches and never reads Prism account files. The launcher checks the SHA-256 of the 8.0.1 shared client or the MultiMC
+searches and never reads Prism account files.
+
+The launcher checks the SHA-256 of the 8.0.1 shared client or the MultiMC
 pack's `instances/<name>/jarmods/bta.jar`. The latter needs the instance's
 `patches` and the launcher's downloaded libraries.
 
@@ -55,17 +57,19 @@ for smoke tests.
 
 ## Releases
 
-Public releases use **`v<target>-b<n>`** (for example `v8.0.1-b11`) as both the
+Public releases use **`v<target>-b<n>`** (for example `v8.0.1-b12`) as both the
 Git tag and the GitHub release tag. The target comes from `BTA_TARGET_VERSION`
 in bta-core, and both Cargo manifests (`Cargo.toml` and `launcher/Cargo.toml`)
-and lockfiles use the matching SemVer version (`8.0.1-b11`). For the next beta,
-bump `-b11` to `-b12` in both manifests and lockfiles. Keep the newest beta on
+and lockfiles use the matching SemVer version (`8.0.1-b12`). For the next beta,
+bump `-b12` to `-b13` in both manifests and lockfiles. Keep the newest beta on
 GitHub Latest so existing launchers can see it.
 
-In GitHub Actions, open **Windows and Linux downloads → Run workflow** on main. Enter a short
+In GitHub Actions, open **Desktop downloads → Run workflow** on main. Enter a short
 release title and player-facing changes in Markdown. Pushes run CI only. The
-read-only Windows and Linux jobs build and test both packages. The publish job requires
+read-only build jobs test the Windows, Linux and macOS packages. The publish job requires
 successful push CI for the selected commit and skips it if main has moved on.
+
+On macOS, build natively with Xcode and a matching JDK 21 using `python3 launcher/package.py`. The launcher reveals verified updates in Finder for manual replacement.
 
 The launcher checks the public GitHub latest release when opened. Play works
 offline. Only a newer `vX.Y.Z-bN` tag with the matching platform asset,

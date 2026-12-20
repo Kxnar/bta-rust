@@ -1,4 +1,4 @@
-name: Windows and Linux downloads
+name: Desktop downloads
 
 on:
   workflow_dispatch:
@@ -123,8 +123,55 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos:
+    if: github.repository == 'Kxnar/bta-rust' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+          workspaces: |
+            . -> target
+            launcher -> target
+      - run: cargo test --release --locked --manifest-path launcher/Cargo.toml
+      - run: python3 launcher/package.py
+      - name: Verify the extracted app and runtime
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "$RUNNER_TEMP/First launch.XXXXXXXX")"
+          ditto -x -k "target/macos/BTA-Rust-Launcher-macOS-${{ matrix.arch }}.zip" "$dest"
+          cd "$dest/BTA Rust.app"
+          codesign --verify --deep --strict .
+          for binary in Contents/MacOS/{bta-launcher,bta-rust} Contents/Resources/runtime/bin/{java,javac}; do
+            lipo -verify_arch "${{ matrix.arch }}" "$binary"
+            "$binary" --version
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-${{ matrix.arch }}
+          path: target/macos/BTA-Rust-Launcher-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: [build, linux]
+    needs: [build, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -136,6 +183,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Linux
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macOS-*
+          merge-multiple: true
       - name: Publish only if this commit is still current
         env:
           GH_TOKEN: ${{ github.token }}
@@ -169,14 +220,16 @@ jobs:
 
           **[Download BTA-Rust-Launcher.AppImage for Linux (x86-64)](https://github.com/$GH_REPO/releases/download/$TAG/BTA-Rust-Launcher.AppImage)**
 
+          **macOS** · [Apple Silicon](https://github.com/$GH_REPO/releases/download/$TAG/BTA-Rust-Launcher-macOS-arm64.zip) · [Intel](https://github.com/$GH_REPO/releases/download/$TAG/BTA-Rust-Launcher-macOS-x86_64.zip)
+
           $CHANGES
 
-          **Already installed?** Click **Check for updates**, then **Update now**.
+          **Already installed?** Click **Check for updates**, then **Update now**. On Mac, choose **Download update**, unzip it and replace the app in Applications.
 
           **First time?** Run your own copy of [Better than Adventure! $TARGET](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher or MultiMC. On Linux, right-click the AppImage, open **Properties → Permissions** and allow execution. Open the launcher and click **Play**.
 
-          This unofficial build is unsigned. Windows may show an unknown publisher warning.
+          The macOS app is ad hoc signed and has no Apple notarization. Unzip it and move BTA Rust to Applications. Windows may show an unknown publisher warning.
           EOF
-          gh release create "$TAG" BTA-Rust-Launcher.exe BTA-Rust-Launcher.AppImage \
+          gh release create "$TAG" BTA-Rust-Launcher.exe BTA-Rust-Launcher.AppImage BTA-Rust-Launcher-macOS-{arm64,x86_64}.zip \
             --target "$COMMIT" --title "BTA Rust $TAG - $TITLE" \
             --notes-file notes.md --latest

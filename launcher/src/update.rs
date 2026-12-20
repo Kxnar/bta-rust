@@ -13,6 +13,10 @@ use std::{
 const ASSET: &str = "BTA-Rust-Launcher.exe";
 #[cfg(target_os = "linux")]
 const ASSET: &str = "BTA-Rust-Launcher.AppImage";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ASSET: &str = "BTA-Rust-Launcher-macOS-arm64.zip";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ASSET: &str = "BTA-Rust-Launcher-macOS-x86_64.zip";
 pub(super) fn download() -> String {
     format!("https://github.com/Kxnar/bta-rust/releases/latest/download/{ASSET}")
 }
@@ -178,7 +182,11 @@ pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
     let exe = super::linux::appimage()?;
-    let mut staged = tempfile::NamedTempFile::new_in(exe.parent().context("executable folder")?)?;
+    #[cfg(target_os = "macos")]
+    let folder = dirs::download_dir().context("Downloads folder")?;
+    #[cfg(not(target_os = "macos"))]
+    let folder = exe.parent().context("executable folder")?;
+    let mut staged = tempfile::NamedTempFile::new_in(folder)?;
     receive(
         response.body_mut().as_reader(),
         &mut staged,
@@ -201,7 +209,22 @@ pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
     // Replace the outer AppImage atomically, never its read-only mounted AppRun.
     #[cfg(target_os = "linux")]
     staged.persist(&exe)?;
+    #[cfg(not(target_os = "macos"))]
     Command::new(exe).spawn()?;
+    // Finder may run a quarantined app from a read-only translocated path.
+    #[cfg(target_os = "macos")]
+    {
+        let archive = staged.with_file_name(format!("{}-{ASSET}", release.tag));
+        staged.persist_noclobber(&archive)?;
+        ensure!(
+            Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(archive)
+                .status()?
+                .success(),
+            "open Finder"
+        );
+    }
     Ok(())
 }
 

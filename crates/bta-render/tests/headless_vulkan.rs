@@ -1956,7 +1956,8 @@ fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
     // Interior RGB from the pinned Java 8.0.1 InvSpriteDumper icons. Each
     // sample sits inside a 3x3 opaque neighborhood and distinguishes faces,
     // UV orientation, or the filled brazier bowl.
-    let checks: [(u16, &[(u32, u32, [u8; 3])]); 4] = [
+    type Pixel = (u32, u32, [u8; 3]);
+    let checks: [(u16, &[Pixel]); 4] = [
         (
             520,
             &[
