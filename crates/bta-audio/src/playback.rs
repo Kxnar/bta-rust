@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn statue_scrape_keeps_concurrent_and_subsequent_mixer_voices() {
-        if !paths::version_root().join(paths::CURRENT_POINTER).exists() {
+        if paths::current_cache_dir(&paths::version_root()).is_none() {
             println!("SKIP: no prepared BTA cache");
             return;
         }
@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     #[ignore = "local prepared cache decode; run with --ignored or gate.py --parity"]
     fn decodes_prepared_bta_sounds_and_records() {
-        if !paths::version_root().join(paths::CURRENT_POINTER).exists() {
+        if paths::current_cache_dir(&paths::version_root()).is_none() {
             println!("SKIP: no prepared BTA cache");
             return;
         }

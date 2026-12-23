@@ -1170,27 +1170,31 @@ impl Sim {
             };
             (hit, actor)
         });
-        // PlayerController: a Spectator (`!canInteract`) neither attacks nor mines.
-        let interact = self.player.gamemode.can_interact();
-        if interact
-            && !input.attack_suppressed
+        let attacking = !input.attack_suppressed
             && !self.player.dead
             && !self.player.sleeping
             && self.screen.is_none()
-            && input.attack_held
-        {
-            // `Minecraft.clickMouse` force-swings on a tile, and on an entity or
-            // miss when Auto Hit is on. Windowed input encodes Auto Hit as
-            // `AttackClick::Any`; tests that omit `attack_click` keep the default.
+            && input.attack_held;
+        if attacking {
+            // `Minecraft.clickMouse` force-swings on a tile with empty arms, and on an
+            // entity or miss when Auto Hit is on, even while carrying a block. Windowed
+            // input encodes Auto Hit as `AttackClick::Any`; tests that omit
+            // `attack_click` keep the default.
             let auto_hit = input
                 .attack_click
                 .is_none_or(|click| click == AttackClick::Any);
-            if creative_click
-                && self.player.held_object.is_none()
-                && ((hit.is_some() && actor.is_none()) || auto_hit)
-            {
+            let swing = if hit.is_some() && actor.is_none() {
+                self.player.held_object.is_none()
+            } else {
+                auto_hit
+            };
+            if creative_click && swing {
                 self.swing_item(true);
             }
+        }
+        // PlayerController: a Spectator (`!canInteract`) swings but neither attacks nor mines.
+        let interact = self.player.gamemode.can_interact();
+        if interact && attacking {
             if let Some((id, kind)) = actor {
                 self.mining = None;
                 self.destroy_delay = self.destroy_delay.saturating_sub(1);

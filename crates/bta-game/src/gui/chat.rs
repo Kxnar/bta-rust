@@ -2,10 +2,10 @@
 //! chat log above the hotbar.
 
 use super::hud_layout::Part;
+use crate::chat::{Completions, Source, suggestions};
 use crate::config::GameConfig;
 
 use super::{Action, BUTTON_TEXT, GuiContext, GuiState, TextEdit, Ui};
-use bta_world::Sim;
 use std::time::Instant;
 
 /// Chat lines kept in the log.
@@ -134,7 +134,7 @@ fn chat_input_completion_editing_and_limits() {
             cursor: "/time se".len(),
             ..Default::default()
         };
-        chat.select_completion(None, 0);
+        chat.select_completion(Source::default(), 0);
         assert_eq!(chat.input, "/time set night");
         assert_eq!(chat.cursor, "/time set".len());
     }
@@ -160,7 +160,7 @@ fn chat_input_completion_editing_and_limits() {
                 TextEdit::Submit,
                 TextEdit::Backspace { word: false },
             ],
-            None,
+            Source::default(),
         ));
         assert_eq!(chat.submit().as_deref(), Some("abEF"));
     }
@@ -177,7 +177,7 @@ fn chat_input_completion_editing_and_limits() {
                 TextEdit::Text("deux ".into()),
                 TextEdit::Delete { word: false },
             ],
-            None,
+            Source::default(),
         );
         assert_eq!(chat.input, "one deux hree");
         let starts = wrap_starts(&chat.input, 6.0, |text| text.chars().count() as f32);
@@ -319,7 +319,7 @@ impl ChatState {
         }
     }
 
-    fn complete(&mut self, sim: Option<&Sim>, reverse: bool) {
+    fn complete(&mut self, source: Source<'_>, reverse: bool) {
         let delta = if reverse { -1 } else { 1 };
         let index = self
             .tab
@@ -327,15 +327,15 @@ impl ChatState {
             .map_or(if reverse { -2 } else { 0 }, |(_, _, current)| {
                 current + delta
             });
-        self.select_completion(sim, index);
+        self.select_completion(source, index);
     }
 
-    fn select_completion(&mut self, sim: Option<&Sim>, index: isize) {
+    fn select_completion(&mut self, source: Source<'_>, index: isize) {
         let (base, cursor) = self.tab.as_ref().map_or_else(
             || (self.input.clone(), self.cursor),
             |(base, cursor, _)| (base.clone(), *cursor),
         );
-        let candidates = crate::chat::completions(&base[..cursor], sim);
+        let candidates = suggestions(&base[..cursor], source).lines;
         let active = index.rem_euclid(candidates.len().max(1) as isize) as usize;
         if let Some(done) = candidates.get(active) {
             self.cursor = done.len();
@@ -352,7 +352,7 @@ impl ChatState {
     fn draw_suggestions(
         &mut self,
         ui: &mut Ui<'_>,
-        sim: Option<&Sim>,
+        source: Source<'_>,
         x: f32,
         y: f32,
         starts: &[usize],
@@ -364,9 +364,12 @@ impl ChatState {
             .map_or(&self.input[..self.cursor], |(base, cursor, _)| {
                 &base[..*cursor]
             });
-        let candidates = crate::chat::completions(prefix, sim);
+        let Completions {
+            start,
+            lines: candidates,
+        } = suggestions(prefix, source);
         if candidates.is_empty() {
-            if let Some(error) = crate::chat::unknown_input(&self.input, sim) {
+            if let Some(error) = crate::chat::unknown_input(&self.input, source.sim) {
                 ui.fill(
                     [x - 2., y - 14., ui.width(&error).ceil() + 1., 12.],
                     [0, 0, 0, 128],
@@ -376,7 +379,6 @@ impl ChatState {
             self.suggestion_area = None;
             return;
         }
-        let start = prefix.rfind(' ').map_or(1, |p| p + 1);
         let labels: Vec<_> = candidates
             .iter()
             .map(|candidate| candidate.get(start..).unwrap_or(candidate))
@@ -450,11 +452,11 @@ impl ChatState {
             );
         }
         if let Some(index) = hovered.filter(|_| ui.input.pressed) {
-            self.select_completion(sim, index as isize);
+            self.select_completion(source, index as isize);
         }
     }
 
-    fn apply_edits(&mut self, edits: &[TextEdit], sim: Option<&Sim>) -> bool {
+    fn apply_edits(&mut self, edits: &[TextEdit], source: Source<'_>) -> bool {
         for edit in edits {
             match edit {
                 TextEdit::Text(text) => self.append_input(text),
@@ -474,11 +476,11 @@ impl ChatState {
                 }
                 TextEdit::Copy => self.copy(),
                 TextEdit::Paste => self.paste(),
-                TextEdit::Older if self.tab.is_some() => self.complete(sim, true),
-                TextEdit::Newer if self.tab.is_some() => self.complete(sim, false),
+                TextEdit::Older if self.tab.is_some() => self.complete(source, true),
+                TextEdit::Newer if self.tab.is_some() => self.complete(source, false),
                 TextEdit::Older => self.older(),
                 TextEdit::Newer => self.newer(),
-                TextEdit::Complete { reverse } => self.complete(sim, *reverse),
+                TextEdit::Complete { reverse } => self.complete(source, *reverse),
                 TextEdit::Submit => return true,
             }
         }
@@ -673,7 +675,12 @@ impl GuiState {
     /// `GuiChat`: the input bar; Enter sends, Up/Down browse history, Tab completes.
     pub(super) fn chat(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
         let c = &mut self.chat;
-        let submit = c.apply_edits(&ui.input.text_edits, ctx.sim);
+        let source = Source {
+            sim: ctx.sim,
+            player: &ctx.config.profile_name,
+            sounds: Some(&ctx.assets.sounds),
+        };
+        let submit = c.apply_edits(&ui.input.text_edits, source);
         if !submit {
             // On-screen keyboard input and synthetic GUI frames use the shared fields.
             c.append_input(&ui.input.text);
@@ -687,7 +694,7 @@ impl GuiState {
                 c.newer();
             }
             if ui.input.tab {
-                c.complete(ctx.sim, false);
+                c.complete(source, false);
             }
         }
         if submit || ui.input.enter {
@@ -712,8 +719,7 @@ impl GuiState {
             [0, 0, 0, 0x80],
         );
         if !self.chat.picker {
-            self.chat
-                .draw_suggestions(ui, ctx.sim, text_x, top, &starts);
+            self.chat.draw_suggestions(ui, source, text_x, top, &starts);
         }
         let input = &self.chat.input;
         let style = crate::chat::input_style(input, ctx.sim);

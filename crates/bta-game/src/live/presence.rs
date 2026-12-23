@@ -37,7 +37,7 @@ pub(super) struct Presence {
 struct Worker {
     tx: SyncSender<activity::Activity<'static>>,
     cancelled: Arc<AtomicBool>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     attempts: Receiver<bool>,
 }
 
@@ -63,7 +63,7 @@ impl Presence {
         self.publish_with(enabled, now, || scene(sim, paused));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn publish(&mut self, enabled: bool, now: Instant, scene: Scene<'_>) {
         self.publish_with(enabled, now, || scene);
     }
@@ -101,7 +101,7 @@ impl Presence {
             let timestamp = *self
                 .start
                 .get_or_insert_with(|| chrono::Utc::now().timestamp());
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let (attempt, attempts) = std::sync::mpsc::channel();
             let worker = std::thread::Builder::new()
                 .name("bta-presence".into())
@@ -131,7 +131,7 @@ impl Presence {
                             let _ = client.close();
                             connected = false;
                         }
-                        #[cfg(test)]
+                        #[cfg(all(test, unix))]
                         let _ = attempt.send(connected);
                     }
                     if connected {
@@ -145,7 +145,7 @@ impl Presence {
                 self.worker = Some(Worker {
                     tx,
                     cancelled,
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     attempts,
                 });
             }
@@ -277,11 +277,16 @@ fn biome_phrase(key: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
     use std::time::Duration;
+    #[cfg(unix)]
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread::{self, JoinHandle},
+    };
 
     fn payload(scene: Scene<'_>) -> Value {
         serde_json::to_value(activity_for(scene)).unwrap()
