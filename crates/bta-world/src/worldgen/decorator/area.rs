@@ -5,7 +5,7 @@ use crate::{ChunkPos, WorldGenerator};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::VecDeque,
     sync::{Arc, OnceLock},
 };
@@ -49,6 +49,86 @@ impl TerrainCache {
 #[inline]
 fn overlay_key(tile: usize, x: usize, y: usize, z: usize) -> u32 {
     ((tile as u32) << 16) | ((y as u32) << 8) | ((z as u32) << 4) | (x as u32)
+}
+
+/// The cells one decoration pass has written, stored densely per touched section. Ore
+/// veins read tens of thousands of cells per owner, so lookups must not hash.
+#[derive(Default)]
+struct Overlay {
+    /// `tile * 16 + y / 16` to an index in `sections` plus one, or zero when untouched.
+    slots: Vec<u16>,
+    sections: Vec<Box<EditedSection>>,
+}
+/// Indexed by `y << 8 | z << 4 | x`. Under 16 KiB, so allocators reuse freed sections.
+struct EditedSection {
+    ids: [u16; 4096],
+    metas: [u8; 4096],
+    written: [u64; 64],
+}
+impl Overlay {
+    fn new(tiles: usize) -> Self {
+        Self {
+            slots: vec![0; tiles * 16],
+            sections: Vec::new(),
+        }
+    }
+    #[inline]
+    fn get(&self, key: u32) -> Option<(u16, u8)> {
+        let section = usize::from(self.slots[key as usize >> 12]).checked_sub(1)?;
+        let section = &self.sections[section];
+        let cell = key as usize & 4095;
+        (section.written[cell / 64] >> (cell % 64) & 1 != 0)
+            .then(|| (section.ids[cell], section.metas[cell]))
+    }
+    fn insert(&mut self, key: u32, id: u16, meta: u8) {
+        let slot = &mut self.slots[key as usize >> 12];
+        if *slot == 0 {
+            self.sections.push(Box::new(EditedSection {
+                ids: [0; 4096],
+                metas: [0; 4096],
+                written: [0; 64],
+            }));
+            *slot = self.sections.len() as u16;
+        }
+        let section = &mut self.sections[usize::from(*slot) - 1];
+        let cell = key as usize & 4095;
+        section.ids[cell] = id;
+        section.metas[cell] = meta;
+        section.written[cell / 64] |= 1 << (cell % 64);
+    }
+    /// Move every tile to a new index in a view of `tiles` tiles.
+    fn remap(&mut self, tiles: usize, to: impl Fn(usize) -> usize) {
+        let mut slots = vec![0; tiles * 16];
+        for (old, sections) in self.slots.as_chunks::<16>().0.iter().enumerate() {
+            slots[to(old) * 16..][..16].copy_from_slice(sections);
+        }
+        self.slots = slots;
+    }
+    /// Every written cell in ascending key order, so all cells of a section are adjacent.
+    fn iter(&self) -> impl Iterator<Item = (u32, u16, u8)> + '_ {
+        let touched = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| **slot != 0);
+        touched.flat_map(|(at, &slot)| {
+            let section = &self.sections[usize::from(slot) - 1];
+            section
+                .written
+                .iter()
+                .enumerate()
+                .flat_map(move |(i, &word)| {
+                    let mut word = word;
+                    std::iter::from_fn(move || {
+                        let bit = (word != 0).then(|| word.trailing_zeros() as usize)?;
+                        word &= word - 1;
+                        let cell = i * 64 + bit;
+                        let key = (at << 12 | cell) as u32;
+                        Some((key, section.ids[cell], section.metas[cell]))
+                    })
+                })
+        })
+    }
 }
 
 /// Skylight columns saved by `Chunk.recalcHeight`. Java queues its other light updates, so
@@ -134,9 +214,11 @@ pub(super) struct Area<'w> {
     tiles: Vec<OnceCell<TileRef<'w>>>,
     center: ChunkPos,
     side: i32,
+    /// The view size `prepare_missing` last ran for.
+    prepared_side: Cell<i32>,
     pub(super) generator: Option<WorldGenerator>,
-    /// Sparse per-owner overlay edits so decoration never deep-clones 264 KiB `ChunkData`s.
-    overlay: FxHashMap<u32, (u16, u8)>,
+    /// Per-owner edits, so decoration never deep-clones 264 KiB `ChunkData`s.
+    overlay: Overlay,
     pub(super) immediate_updates: bool,
     pub(super) disable_leaf_decay: bool,
     pub(super) sapling_growth: bool,
@@ -170,13 +252,14 @@ impl<'w> Area<'w> {
             tiles: tiles.into_iter().map(OnceCell::from).collect(),
             center,
             side: 3,
+            prepared_side: Cell::new(0),
             generator: None,
             immediate_updates: true,
             disable_leaf_decay: false,
             sapling_growth: false,
             callback_rng: JavaRandom::new(0),
             immediate_ticks: Default::default(),
-            overlay: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            overlay: Overlay::new(9),
             origin: IVec3::ZERO,
             x_pos: 0,
             z_pos: 0,
@@ -224,27 +307,20 @@ impl<'w> Area<'w> {
             return;
         }
         let pad = (side - old_side) / 2;
-        let remap = |key: u32| {
-            let old = key >> 16;
-            let old_side = old_side as u32;
-            let pad = pad as u32;
-            let new = pad + old % old_side + side as u32 * (pad + old / old_side);
-            (new << 16) | (key & 0xffff)
+        let remap = |old: usize| {
+            let (old_side, pad) = (old_side as usize, pad as usize);
+            pad + old % old_side + side as usize * (pad + old / old_side)
         };
-        self.overlay = self
-            .overlay
-            .drain()
-            .map(|(key, id)| (remap(key), id))
-            .collect();
+        self.overlay.remap((side * side) as usize, remap);
         let mut heights = vec![UNCHANGED; (side * side) as usize * 256];
         for (old, columns) in self.heights.as_chunks::<256>().0.iter().enumerate() {
-            let start = (remap((old as u32) << 16) >> 16) as usize * 256;
+            let start = remap(old) * 256;
             heights[start..start + 256].copy_from_slice(columns);
         }
         self.heights = heights;
         let mut tiles: Vec<_> = (0..side * side).map(|_| OnceCell::new()).collect();
         for (old, tile) in std::mem::take(&mut self.tiles).into_iter().enumerate() {
-            tiles[(remap((old as u32) << 16) >> 16) as usize] = tile;
+            tiles[remap(old)] = tile;
         }
         self.tiles = tiles;
         self.side = side;
@@ -271,8 +347,29 @@ impl<'w> Area<'w> {
                 }
             }
             let generator = self.generator.as_ref().unwrap();
+            self.prepare_missing(generator, i);
             TileRef::Owned(generator.base_cache.sample(generator, pos))
         })
+    }
+    /// A feature that reaches past the loaded chunks usually visits several of them. Start
+    /// generating the others on worker threads, so the render thread does not produce one
+    /// after another. This only fills the terrain cache: `touched` must not change.
+    fn prepare_missing(&self, generator: &WorldGenerator, wanted: usize) {
+        let Some(world) = self.live_world else {
+            return;
+        };
+        if self.prepared_side.replace(self.side) == self.side {
+            return;
+        }
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let pos = self.tile_pos(i);
+            if i != wanted && tile.get().is_none() && !world.has_chunk(pos) {
+                let generator = generator.clone();
+                rayon::spawn(move || {
+                    generator.base_cache.sample(&generator, pos);
+                });
+            }
+        }
     }
     fn column_height(&self, column: usize) -> i32 {
         i32::from(match self.heights[column] {
@@ -348,20 +445,20 @@ impl<'w> Area<'w> {
         let Some((i, x, y, z)) = self.locate(p) else {
             return AIR;
         };
-        if let Some(&(id, _)) = self.overlay.get(&overlay_key(i, x, y, z)) {
+        if let Some((id, _)) = self.overlay.get(overlay_key(i, x, y, z)) {
             return id;
         }
         self.tile(i).get_block(x, y, z)
     }
     pub(super) fn meta(&self, p: IVec3) -> u8 {
         self.locate(p).map_or(0, |(i, x, y, z)| {
-            self.overlay.get(&overlay_key(i, x, y, z)).map_or_else(
+            self.overlay.get(overlay_key(i, x, y, z)).map_or_else(
                 || {
                     self.tile(i)
                         .section(y / 16)
                         .map_or(0, |s| s.get_meta(x, y % 16, z))
                 },
-                |&(_, meta)| meta,
+                |(_, meta)| meta,
             )
         })
     }
@@ -389,12 +486,12 @@ impl<'w> Area<'w> {
             if i == self.tiles.len() / 2 && self.live_world.is_none() {
                 let before = self
                     .overlay
-                    .get(&key)
-                    .map(|&(id, _)| id)
+                    .get(key)
+                    .map(|(id, _)| id)
                     .unwrap_or_else(|| self.tile(i).get_block(x, y, z));
                 self.writes.push((x, y, z, before, id, meta));
             }
-            self.overlay.insert(key, (id, meta));
+            self.overlay.insert(key, id, meta);
             let column = i * 256 + z * 16 + x;
             let height = self.column_height(column);
             if traits::has(id, traits::CASTS_SHADE) {
@@ -407,7 +504,7 @@ impl<'w> Area<'w> {
         }
     }
     fn stored(&self, key: u32) -> u16 {
-        self.overlay.get(&key).map_or_else(
+        self.overlay.get(key).map_or_else(
             || {
                 self.tile((key >> 16) as usize).get_block(
                     (key & 15) as usize,
@@ -415,7 +512,7 @@ impl<'w> Area<'w> {
                     (key >> 4 & 15) as usize,
                 )
             },
-            |&(id, _)| id,
+            |(id, _)| id,
         )
     }
     /// `Chunk.recalcHeight`. Worlds with a ceiling keep their generated height map.
@@ -653,8 +750,8 @@ impl<'w> Area<'w> {
         *sky = std::mem::take(&mut area.sky);
         let blocks = area
             .overlay
-            .into_iter()
-            .map(|(key, (id, meta))| {
+            .iter()
+            .map(|(key, id, meta)| {
                 let chunk = positions[(key >> 16) as usize];
                 let pos = crate::BlockPos {
                     x: chunk.x * 16 + (key as i32 & 15),
@@ -703,11 +800,10 @@ impl<'w> Area<'w> {
     }
     pub(super) fn into_growth_changes(self) -> Vec<(crate::BlockPos, u16, u8)> {
         let positions: Vec<_> = (0..self.tiles.len()).map(|i| self.tile_pos(i)).collect();
-        let mut changes: Vec<_> = self.overlay.into_iter().collect();
-        changes.sort_unstable();
-        changes
-            .into_iter()
-            .map(|(key, (id, meta))| {
+        // Ascending keys: by chunk, then height, Z and X.
+        self.overlay
+            .iter()
+            .map(|(key, id, meta)| {
                 let chunk = positions[(key >> 16) as usize];
                 (
                     crate::BlockPos {
@@ -726,6 +822,33 @@ impl<'w> Area<'w> {
 #[test]
 fn generated_chest_positions_facing_and_slots() {
     use crate::containers::Container;
+    {
+        // Edits keep their last value and iterate in key order, also after the view grows.
+        let mut overlay = Overlay::new(9);
+        let mut expected = std::collections::BTreeMap::new();
+        let mut rng = JavaRandom::new(7);
+        for i in 0..4000 {
+            let mut next = |bound| rng.next_int_bounded(bound) as usize;
+            let key = overlay_key(next(9), next(16), next(256), next(16));
+            // Air is a written cell too.
+            let value = ((i % 5) as u16 * 0x0fff, next(256) as u8);
+            assert_eq!(overlay.get(key), expected.get(&key).copied());
+            overlay.insert(key, value.0, value.1);
+            expected.insert(key, value);
+        }
+        let grown = |tile: usize| 6 + tile % 3 + 5 * (tile / 3);
+        for grow in [false, true] {
+            if grow {
+                overlay.remap(25, grown);
+                expected = expected
+                    .into_iter()
+                    .map(|(k, v)| ((grown(k as usize >> 16) as u32) << 16 | k & 0xffff, v))
+                    .collect();
+            }
+            let edits = expected.iter().map(|(&key, &(id, meta))| (key, id, meta));
+            assert!(overlay.iter().eq(edits), "grown={grow}");
+        }
+    }
     // BTA 8.0.1 WorldFeatureDungeon.place and WorldFeatureLabyrinth.generateDungeon
     // in a stone chamber centered on (8,32,8), with a two-high east opening for the former.
     for (lab, seed, expected) in [

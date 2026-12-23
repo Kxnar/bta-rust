@@ -231,6 +231,7 @@ impl World {
         let mut unloaded = Vec::with_capacity(removed.len() * 16);
         for p in &removed {
             self.chunks.remove(p);
+            self.removed_chunks += 1;
             self.tile_entity_chunks.remove(p);
             self.pending_population_set.remove(p);
             self.count_near(*p, -1);
@@ -325,6 +326,10 @@ impl World {
     }
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
+    }
+    /// How many chunks have been evicted. While it is unchanged, loaded chunks stay loaded.
+    pub fn removed_chunks(&self) -> u64 {
+        self.removed_chunks
     }
     /// `ChunkProviderThreaded.chunkExists` followed by `provideChunk`: load each
     /// listed chunk that is resident or saved, without generating missing ones.
@@ -547,43 +552,24 @@ impl World {
     ) {
         let mut relight = BTreeSet::new();
         let mut remove_tiles = FxHashSet::default();
-        for (pos, id, meta) in updates.blocks {
-            if !self.contains(pos) {
-                self.population_spill
-                    .entry(pos.chunk())
-                    .or_default()
-                    .blocks
-                    .push((pos, id, meta));
+        // Decoration returns all edits of a section together.
+        for edits in updates
+            .blocks
+            .chunk_by(|a, b| a.0.section() == b.0.section())
+        {
+            if edits.iter().all(|&(pos, ..)| self.contains(pos)) {
+                self.commit_section(edits, &mut relight, &mut remove_tiles);
                 continue;
             }
-            let old = self.block(pos);
-            if old == id && self.meta(pos) == meta {
-                continue;
-            }
-            let (x, y, z) = coords(pos);
-            self.store_block(pos, id).set_meta(x, y, z, meta);
-            if self.blocks.light_block(old) != self.blocks.light_block(id)
-                || self.blocks.light_emission(old) != self.blocks.light_emission(id)
-            {
-                relight.insert(pos.chunk());
-            }
-            if old != id {
-                if matches!(id, 270 | 272 | 460 | 461 | 630 | 700) {
-                    self.changed.insert(pos);
-                }
-                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
-                    self.triggers.insert(pos);
+            // The coordinate limit can cut through a loaded chunk.
+            for edit in edits {
+                if self.contains(edit.0) {
+                    let edit = std::slice::from_ref(edit);
+                    self.commit_section(edit, &mut relight, &mut remove_tiles);
                 } else {
-                    self.triggers.remove(&pos);
+                    let spill = self.population_spill.entry(edit.0.chunk()).or_default();
+                    spill.blocks.push(*edit);
                 }
-                self.furnaces.remove(&pos);
-                if id == crate::ids::THERMAL_VENT {
-                    self.vents.insert(pos);
-                } else if old == crate::ids::THERMAL_VENT {
-                    self.vents.remove(&pos);
-                    self.owned_vents.remove(&pos);
-                }
-                remove_tiles.insert(pos);
             }
         }
         for p in remove_tiles
@@ -658,6 +644,78 @@ impl World {
         loaded.meta.terrain_populated = true;
         loaded.dirty = true;
         self.settle_weather(owner);
+    }
+
+    /// Store decoration's edits of one loaded section, looking the section up once.
+    fn commit_section(
+        &mut self,
+        edits: &[(BlockPos, u16, u8)],
+        relight: &mut BTreeSet<ChunkPos>,
+        remove_tiles: &mut FxHashSet<BlockPos>,
+    ) {
+        let Some(&(first, ..)) = edits
+            .iter()
+            .find(|&&(pos, id, meta)| self.block(pos) != id || self.meta(pos) != meta)
+        else {
+            return;
+        };
+        let at = first.section();
+        let tracked = |set: &BTreeSet<BlockPos>| {
+            let corner = |x, end| BlockPos { x, y: end, z: end };
+            set.range(corner(at.x * 16, i32::MIN)..=corner(at.x * 16 + 15, i32::MAX))
+                .any(|p| p.section() == at)
+        };
+        let (triggers, furnaces) = (tracked(&self.triggers), tracked(&self.furnaces));
+        self.edit_section(first);
+        let c = self.chunks.get_mut(&chunk(at)).unwrap();
+        let has_tiles = !c.meta.tile_entities.is_empty();
+        let section = Arc::make_mut(c.sections[at.y as usize].as_mut().unwrap());
+        // One block for each combination of section faces that an edit touches.
+        let mut borders = [None; 27];
+        for &(pos, id, meta) in edits {
+            let (x, y, z) = coords(pos);
+            let old = section.get_block(x, y, z) & 0x3fff;
+            if old == id && section.get_meta(x, y, z) == meta {
+                continue;
+            }
+            section.set_block(x, y, z, id);
+            section.set_meta(x, y, z, meta);
+            let side = |v: usize| usize::from(v == 0) + 2 * usize::from(v == 15);
+            borders[side(x) + 3 * side(y) + 9 * side(z)] = Some(pos);
+            if old == id {
+                continue;
+            }
+            c.ticking |=
+                u16::from(crate::sim::farming::has_random_tick(id & 0x3fff)) << (pos.y >> 4);
+            if self.blocks.light_block(old) != self.blocks.light_block(id)
+                || self.blocks.light_emission(old) != self.blocks.light_emission(id)
+            {
+                relight.insert(chunk(at));
+            }
+            if matches!(id, 270 | 272 | 460 | 461 | 630 | 700) {
+                self.changed.insert(pos);
+            }
+            if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
+                self.triggers.insert(pos);
+            } else if triggers {
+                self.triggers.remove(&pos);
+            }
+            if furnaces {
+                self.furnaces.remove(&pos);
+            }
+            if id == crate::ids::THERMAL_VENT {
+                self.vents.insert(pos);
+            } else if old == crate::ids::THERMAL_VENT {
+                self.vents.remove(&pos);
+                self.owned_vents.remove(&pos);
+            }
+            if has_tiles {
+                remove_tiles.insert(pos);
+            }
+        }
+        for pos in borders.into_iter().flatten() {
+            self.invalidate_block_neighbors(pos);
+        }
     }
 
     /// WEATHER-02: `ChunkProviderThreaded.decorate` ends with the weather's effect.

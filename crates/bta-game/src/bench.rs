@@ -311,6 +311,7 @@ fn run_render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
     let mut submit = 0.0;
     let mut quads = 0.0;
     let mut last = None;
+    let mut drawn = bta_render::DrawnCounts::default();
     let mut fx = ClientEffects::new(&sim);
     for _ in 0..opts.frames {
         let t = Instant::now();
@@ -352,7 +353,8 @@ fn run_render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
         loop_ms.push(ms_since(t));
         frame_ms.push(stats.frame_time_ms);
         submit += stats.cpu_submit_ms;
-        quads += f64::from(stats.drawn_quads);
+        drawn = renderer.drawn_counts();
+        quads += f64::from(drawn.quads);
         last = Some(stats);
     }
     let last = last.expect("frames > 0");
@@ -385,8 +387,8 @@ fn run_render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
         loop_ms: FrameSummary::from_ms(&loop_ms),
         cpu_submit_ms_mean: submit / n,
         drawn_quads_mean: quads / n,
-        drawn_quads_last: last.drawn_quads,
-        drawn_sections_last: last.drawn_sections,
+        drawn_quads_last: drawn.quads,
+        drawn_sections_last: drawn.sections,
         resident_sections_last: last.resident_sections,
         chunks_loaded_end: sim.world.loaded_chunks().count(),
         chunks_streamed: streamer.total_inserted - streamed_before,

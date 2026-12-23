@@ -66,6 +66,8 @@ pub(crate) struct ChunkStreamer {
     radius: u32,
     offsets: Vec<(i32, i32)>,
     last_center: Option<ChunkPos>,
+    /// The center and eviction count for which every chunk in `radius` was loaded.
+    complete: Option<(ChunkPos, u64)>,
     max_in_flight: usize,
     pub(crate) total_inserted: usize,
 }
@@ -108,6 +110,7 @@ impl ChunkStreamer {
             radius: 0,
             offsets: Vec::new(),
             last_center: None,
+            complete: None,
             max_in_flight: threads * 4,
             total_inserted: 0,
         })
@@ -122,6 +125,7 @@ impl ChunkStreamer {
     /// generating chunks for a session that is closing.
     pub(crate) fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.complete = None;
         self.pending.clear();
         self.ready.clear();
         self.ready_set.clear();
@@ -146,6 +150,7 @@ impl ChunkStreamer {
     fn set_radius(&mut self, radius: u32) {
         if radius != self.radius || self.offsets.is_empty() {
             self.radius = radius;
+            self.complete = None;
             self.offsets = spiral(radius);
         }
     }
@@ -301,12 +306,16 @@ impl ChunkStreamer {
         let free = live_limit
             .saturating_sub(self.pending.len())
             .min(ready_room);
-        if free > 0 {
+        let state = (center, sim.world.removed_chunks());
+        if free > 0 && self.complete != Some(state) {
             let wanted: Vec<ChunkPos> = self
                 .missing(&sim.world, center)
                 .filter(|p| !self.pending.contains_key(p) && !self.ready_set.contains(p))
                 .take(free)
                 .collect();
+            if wanted.is_empty() && self.pending.is_empty() && self.ready.is_empty() {
+                self.complete = Some(state);
+            }
             for p in wanted {
                 self.request(p);
             }
@@ -397,6 +406,19 @@ mod tests {
                 assert!(
                     start.elapsed().as_secs() < 60,
                     "streaming did not converge: {st:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Once everything is loaded the search stops, until a chunk is evicted.
+            s.update(&mut sim, 3, 4).unwrap();
+            assert!(s.complete.is_some());
+            let hole = player_chunk(&sim);
+            sim.world.unload_chunks(|p| p != hole).unwrap();
+            while !sim.world.has_chunk(hole) {
+                s.update(&mut sim, 3, 4).unwrap();
+                assert!(
+                    start.elapsed().as_secs() < 60,
+                    "the evicted chunk stayed missing"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }

@@ -105,6 +105,10 @@ impl LiveApp {
         let Some((interval, summary)) = log.sample(end) else {
             return;
         };
+        let drawn = self
+            .renderer
+            .as_ref()
+            .map_or_else(Default::default, |r| r.drawn_counts());
         let mut context = format!(
             "focused={} paused={} distance={} loaded={} pending={} ready={} mesh_jobs={} resident={} drawn={} quads={}",
             self.focused,
@@ -115,8 +119,8 @@ impl LiveApp {
             t.ready,
             stats.active_mesh_jobs,
             stats.resident_sections,
-            stats.drawn_sections,
-            stats.drawn_quads,
+            drawn.sections,
+            drawn.quads,
         );
         if let Some(session) = &self.session {
             use std::fmt::Write;

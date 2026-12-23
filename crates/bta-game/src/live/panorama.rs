@@ -59,7 +59,7 @@ impl LiveApp {
                 tick_animations: false,
             },
         );
-        extra.effects.tile_entities = tile_entities::render(&s.sim, 0., None);
+        extra.effects.tile_entities = tile_entities::render(&s.sim, 0., None, |_| true);
         extra.effects.items_3d = cfg.option_switch("3Ditems", false);
         extra.effects.entity_shadows = cfg.option_switch("entity_shadows", true);
         extra.effects.player_skin = crate::gui::player_skin(cfg);
