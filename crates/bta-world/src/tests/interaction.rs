@@ -1322,4 +1322,43 @@ fn mining_swing_matches_java_hold_cadence() {
         })
         .collect();
     assert_eq!(actor_progress, actor_expected);
+
+    // A carried block only holds back the swing at a tile, not at a miss. Spectators
+    // swing as well, without mining.
+    for (held, tile, click, swings) in [
+        (true, false, AttackClick::Any, true),
+        (true, false, AttackClick::Tile, false),
+        (true, true, AttackClick::Any, false),
+        (false, true, AttackClick::Any, true),
+    ] {
+        let mut clicker = Sim::new(flat()).unwrap();
+        clicker.player.position = DVec3::new(3.5, 7., 3.5);
+        if tile {
+            clicker.world.set_block(p(3, 8, 5), STONE, 0);
+        }
+        if held {
+            clicker.player.held_object = Some(crate::HeldObject {
+                block: DIRT,
+                meta: 0,
+                entity: None,
+            });
+        } else {
+            clicker.player.gamemode = crate::Gamemode::Spectator;
+        }
+        for click in [click, AttackClick::Inactive] {
+            clicker
+                .step(InputFrame {
+                    attack_held: true,
+                    attack_click: Some(click),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            clicker.player.swing_progress > 0.,
+            swings,
+            "{held}, {tile}, {click:?}"
+        );
+        assert!(clicker.mining.is_none());
+    }
 }

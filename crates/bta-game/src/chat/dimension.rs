@@ -97,7 +97,7 @@ fn travel(sim: &mut Sim, destination: PortalDestination) -> std::io::Result<()> 
 }
 
 // Java Double.toString switches to scientific notation outside this interval.
-fn double_text(number: f64) -> String {
+pub(super) fn double_text(number: f64) -> String {
     if number == 0. || (0.001..1e7).contains(&number.abs()) {
         return format!("{number:?}");
     }

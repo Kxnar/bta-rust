@@ -8,10 +8,13 @@
 
 mod chunk;
 mod clone_blocks;
+mod completion;
 mod dimension;
 mod mobspawning;
 mod particle;
 mod sound;
+
+pub(crate) use completion::{Completions, Source, completions as suggestions};
 
 use bta_world::{
     BlockPos, FillMode, InputCommand, ItemStack, Sim, Weather,
@@ -904,211 +907,6 @@ const RULE_ARGUMENTS: &[(&str, &str)] = &[
     ("treecapitator", "value"),
 ];
 
-const SELECTORS: [&str; 5] = ["@a", "@e", "@p", "@r", "@s"];
-const BOOL_VALUES: [&str; 2] = ["false", "true"];
-const FIRE_SPREAD_VALUES: [&str; 3] = ["all", "foliage", "none"];
-const FILL_MODES: [&str; 5] = ["destroy", "hollow", "keep", "outline", "replace"];
-const CLONE_FILTERS: [&str; 3] = ["filtered", "masked", "replace"];
-const CLONE_MOVE_MODES: [&str; 3] = ["force", "move", "normal"];
-const DAMAGE_TYPES: [&str; 6] = [
-    "damagetype.blast",
-    "damagetype.combat",
-    "damagetype.drown",
-    "damagetype.fall",
-    "damagetype.fire",
-    "damagetype.generic",
-];
-const DIMENSIONS: [&str; 3] = ["drift", "nether", "overworld"];
-// CommandHelper.init registers WorldFeature simple names without the prefix.
-const WORLD_FEATURES: [&str; 53] = [
-    "Algae",
-    "Cactus",
-    "CherryTreeFancy",
-    "Clay",
-    "DeadBush",
-    "Dungeon",
-    "Fire",
-    "Flowers",
-    "Glowstone",
-    "GrassPatch",
-    "HangingDungeonBasalt",
-    "HangingDungeonGloomstone",
-    "HangingDungeonNetherrack",
-    "HangingDungeonSlate",
-    "Labyrinth",
-    "Lake",
-    "Liquid",
-    "Meadow",
-    "MudPatch",
-    "NetherSpring",
-    "Ore",
-    "Permaice",
-    "Pumice",
-    "Pumpkin",
-    "RichScorchedDirt",
-    "SpinifexPatch",
-    "Sponge",
-    "SpoonerTree",
-    "SpoonerTreeBamboo",
-    "SpoonerTreeCone",
-    "SpoonerTreeMangrove",
-    "SpoonerTreeNormal",
-    "SpoonerTreePalm",
-    "SpoonerTreeProcedural",
-    "SpoonerTreeRainforest",
-    "SpoonerTreeRound",
-    "SpoonerTreeStick",
-    "SugarCane",
-    "SugarCaneTall",
-    "TallGrass",
-    "Tree",
-    "TreeCaatinga",
-    "TreeCherry",
-    "TreeEucalyptus",
-    "TreeFancy",
-    "TreeFancyRainforest",
-    "TreePalm",
-    "TreeShapeSwamp",
-    "TreeShrub",
-    "TreeTaigaBushy",
-    "TreeTaigaTall",
-    "TreeTall",
-    "TreeThorn",
-];
-
-fn ascii_prefix(candidate: &str, partial: &str) -> bool {
-    candidate
-        .get(..partial.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(partial))
-}
-
-fn prefix_matches(candidate: &str, partial: &str) -> bool {
-    ascii_prefix(candidate, partial) && candidate != partial
-}
-
-// CommandHelper.getStringToSuggest: full id, then the segment after ':' or '.'.
-fn namespaced_suggestion<'a>(full: &'a str, partial: &str) -> Option<&'a str> {
-    if ascii_prefix(full, partial) {
-        return Some(full);
-    }
-    let short = if let Some((_, short)) = full.split_once(':') {
-        short
-    } else {
-        full.split_once('.')?.1
-    };
-    ascii_prefix(short, partial).then_some(short)
-}
-
-fn is_clone_coord(token: &str) -> bool {
-    integer_coordinate(token, 0.0, false).is_some()
-}
-
-fn clone_argument_suggestions(line: &str, parts: &[&str], sim: Option<&Sim>) -> Vec<String> {
-    let ["clone", rest @ ..] = parts else {
-        return Vec::new();
-    };
-    let Some((partial, mut args)) = rest.split_last() else {
-        return Vec::new();
-    };
-    if args.is_empty() {
-        return complete_partial(line, partial, ["from"]);
-    }
-    if args[0] == "from" {
-        if args.len() == 1 {
-            return complete_partial(line, partial, DIMENSIONS);
-        }
-        args = &args[2..];
-    }
-    if args.len() < 6 {
-        return Vec::new();
-    }
-    if !args[..6].iter().copied().all(is_clone_coord) {
-        return Vec::new();
-    }
-    args = &args[6..];
-    if args.is_empty() {
-        return complete_partial(line, partial, ["to"]);
-    }
-    if args[0] == "to" {
-        if args.len() == 1 {
-            return complete_partial(line, partial, DIMENSIONS);
-        }
-        args = &args[2..];
-    }
-    if args.len() < 3 {
-        return Vec::new();
-    }
-    if !args[..3].iter().copied().all(is_clone_coord) {
-        return Vec::new();
-    }
-    match &args[3..] {
-        [] => complete_partial(line, partial, CLONE_FILTERS),
-        ["replace" | "masked"] => complete_partial(line, partial, CLONE_MOVE_MODES),
-        ["filtered"] => block_id_suggestions(line, partial, sim),
-        ["filtered", _] => complete_partial(line, partial, CLONE_MOVE_MODES),
-        _ => Vec::new(),
-    }
-}
-
-fn block_id_suggestions(line: &str, partial: &str, sim: Option<&Sim>) -> Vec<String> {
-    sim.map_or_else(Vec::new, |sim| {
-        complete_namespaced(
-            line,
-            partial,
-            sim.registry
-                .blocks
-                .iter()
-                .map(|def| def.namespace_id.as_str()),
-        )
-    })
-}
-
-fn complete_partial(
-    line: &str,
-    partial: &str,
-    options: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Vec<String> {
-    let head = line.rsplit_once(' ').map_or(line, |(head, _)| head);
-    let mut names: Vec<String> = options
-        .into_iter()
-        .filter(|option| prefix_matches(option.as_ref(), partial))
-        .map(|option| format!("{head} {}", option.as_ref()))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn complete_namespaced<'a>(
-    line: &str,
-    partial: &str,
-    ids: impl IntoIterator<Item = &'a str>,
-) -> Vec<String> {
-    let head = line.rsplit_once(' ').map_or(line, |(head, _)| head);
-    let mut names: Vec<String> = ids
-        .into_iter()
-        .filter_map(|id| namespaced_suggestion(id, partial))
-        .filter(|id| *id != partial)
-        .map(|id| format!("{head} {id}"))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn game_rule_values(name: &str) -> &'static [&'static str] {
-    match name {
-        "fireSpread" => &FIRE_SPREAD_VALUES,
-        "randomTickSpeed" | "itemDespawnDelay" | "playerItemDespawnDelay" => &[],
-        _ if RULE_ARGUMENTS.iter().any(|&(key, _)| key == name) => &BOOL_VALUES,
-        _ => &[],
-    }
-}
-
-fn entity_id_suggestions(line: &str, partial: &str) -> Vec<String> {
-    complete_namespaced(line, partial, mobspawning::ENTITIES)
-}
-
 fn admin_help() -> Vec<String> {
     let mut lines = [
         "/achievement (grant|revoke)",
@@ -1609,15 +1407,6 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
     }
 }
 
-/// Tab completion for the current chat text: returns the completed line, cycling
-/// through matches with `index`.
-#[cfg(test)]
-pub(crate) fn complete(line: &str, index: isize, sim: Option<&Sim>) -> Option<String> {
-    let candidates = completions(line, sim);
-    let index = index.rem_euclid(candidates.len().max(1) as isize);
-    candidates.into_iter().nth(index as usize)
-}
-
 fn has_admin(sim: Option<&Sim>) -> bool {
     sim.and_then(|s| s.world.storage.as_ref())
         .is_none_or(|s| s.level.cheats_enabled)
@@ -1665,206 +1454,33 @@ pub(crate) fn unknown_input(input: &str, sim: Option<&Sim>) -> Option<String> {
     syntax("Unknown command", "/").lines.pop()
 }
 
-pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
-    let Some(cmd) = line.strip_prefix('/') else {
-        return Vec::new();
-    };
-    let parts: Vec<&str> = cmd.split(' ').collect();
-    let admin = has_admin(sim);
-    if parts.len() > 1 && !known_root(parts[0], admin) {
-        return Vec::new();
-    }
-    match parts.as_slice() {
-        ["particle", partial] => particle::IDS
-            .iter()
-            .filter(|key| {
-                key.to_ascii_lowercase()
-                    .starts_with(&partial.to_ascii_lowercase())
-            })
-            .map(|key| format!("/particle {key}"))
-            .collect(),
-        ["playsound", _, partial] => complete_partial(
-            line,
-            partial,
-            sound::CATEGORIES
-                .into_iter()
-                .map(|(key, _)| key.to_ascii_uppercase()),
-        ),
-        ["playsound", _, _, partial] => complete_partial(line, partial, SELECTORS),
-        ["mobspawning", "hostile" | "passive", partial] | ["mobspawning", "set", _, partial] => {
-            ["false", "true"]
-                .into_iter()
-                .filter(|s| s.starts_with(partial))
-                .map(|v| format!("{} {v}", line.rsplit_once(' ').unwrap().0))
-                .collect()
-        }
-        [partial] => {
-            let prefix = partial.to_ascii_lowercase();
-            ROOTS
-                .iter()
-                .filter(|&&name| {
-                    (admin || ordinary_command(name))
-                        && name.starts_with(&prefix)
-                        && name != *partial
-                })
-                .map(|name| format!("/{name}"))
-                .collect()
-        }
-        ["summon", partial] => entity_id_suggestions(line, partial),
-        ["gamerule" | "gr", partial] => {
-            complete_partial(line, partial, RULE_ARGUMENTS.iter().map(|&(name, _)| name))
-        }
-        ["gamerule" | "gr", rule, partial] => {
-            complete_partial(line, partial, game_rule_values(rule))
-        }
-        ["mobspawning", "set", partial] => entity_id_suggestions(line, partial),
-        ["gamemode", _, partial] | ["particle", _, partial] | ["testfor", "entity", partial] => {
-            complete_partial(line, partial, SELECTORS)
-        }
-        ["damage", _, partial] => complete_namespaced(line, partial, DAMAGE_TYPES),
-        ["place" | "gen" | "generate", partial] => complete_partial(line, partial, WORLD_FEATURES),
-        ["clone", ..] => clone_argument_suggestions(line, parts.as_slice(), sim),
-        ["fill", _, _, _, _, _, _, _, partial] => complete_partial(line, partial, FILL_MODES),
-        ["achievement", "grant" | "revoke", partial] => {
-            let mut names = complete_partial(line, partial, ["*"]);
-            if let Some(sim) = sim {
-                names.extend(complete_namespaced(
-                    line,
-                    partial,
-                    sim.registry
-                        .achievements
-                        .iter()
-                        .map(|def| def.name_key.as_str()),
-                ));
-                names.sort();
-                names.dedup();
-            }
-            names
-        }
-        ["biome", "set" | "locate", partial] => sim.map_or_else(Vec::new, |sim| {
-            complete_namespaced(
-                line,
-                partial,
-                sim.registry
-                    .biomes
-                    .iter()
-                    .map(|def| def.registry_key.as_str()),
-            )
-        }),
-        ["setblock", _, _, _, partial]
-        | ["fill", _, _, _, _, _, _, partial]
-        | ["testfor", "block", partial]
-        | ["fill", _, _, _, _, _, _, _, "replace", partial] => {
-            block_id_suggestions(line, partial, sim)
-        }
-        [c, partial] => {
-            let opts: Vec<String> = match *c {
-                "clone" => vec!["from".into()],
-                "gamemode" => ["survival", "creative", "hardcore", "adventure", "spectator"]
-                    .map(String::from)
-                    .to_vec(),
-                "weather" | "w" => {
-                    let prefix = partial.to_ascii_lowercase();
-                    let mut names: Vec<_> = WEATHER_NAMES
-                        .iter()
-                        .filter_map(|(short, _)| {
-                            let full = format!("weather.{short}");
-                            if full.starts_with(&prefix) {
-                                Some(full)
-                            } else {
-                                short.starts_with(&prefix).then(|| (*short).to_owned())
-                            }
-                        })
-                        .map(|name| format!("/{c} {name}"))
-                        .collect();
-                    if "clear".starts_with(&prefix) {
-                        names.push(format!("/{c} clear"));
-                    }
-                    names.sort();
-                    return names;
-                }
-                "teleport" | "tp" => SELECTORS
-                    .into_iter()
-                    .chain(DIMENSIONS)
-                    .map(String::from)
-                    .collect(),
-                "give" | "clear" | "kill" | "damage" | "heal" | "message" | "msg" | "whisper"
-                | "tell" | "tellraw" => SELECTORS.map(String::from).to_vec(),
-                "spawn" => ["@a", "@e", "@p", "@r", "@s", "get"]
-                    .map(String::from)
-                    .to_vec(),
-                root => literal_children(root)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            };
-            let mut v: Vec<String> = opts
-                .into_iter()
-                .filter(|o| o.starts_with(&partial.to_ascii_lowercase()) && o != partial)
-                .map(|o| format!("/{c} {o}"))
-                .collect();
-            v.sort();
-            v.dedup();
-            v
-        }
-        ["time", mode @ ("set" | "add"), partial] => {
-            let mut options = Vec::new();
-            if *mode == "set" {
-                options.extend(
-                    DAY_TIMES
-                        .iter()
-                        .filter(|(name, _)| name.starts_with(partial))
-                        .map(|(name, _)| format!("/time set {name}")),
-                );
-                if sim.is_none_or(seasons_cycle) {
-                    options.extend(SEASONS.map(|name| format!("/time set {name}")));
-                }
-            }
-            let split = partial.find(|c| !numeric_char(c)).unwrap_or(partial.len());
-            let (number, suffix) = partial.split_at(split);
-            if decimal(number).is_some() {
-                options.extend(
-                    ["d", "s", "t"]
-                        .iter()
-                        .filter(|unit| unit.starts_with(suffix))
-                        .map(|unit| format!("/time {mode} {number}{unit}")),
-                );
-            }
-            options.sort();
-            options
-        }
-        ["time", "query", partial] => ["day", "daytime", "gametime"]
-            .into_iter()
-            .filter(|query| query.starts_with(partial))
-            .map(|query| format!("/time query {query}"))
-            .collect(),
-        [command @ ("give" | "clear"), player, partial] => {
-            let prefix = partial.to_ascii_lowercase();
-            let mut names = Vec::new();
-            if let Some(sim) = sim {
-                for item in &sim.registry.items {
-                    if item.namespace_id.starts_with(&prefix) {
-                        names.push(format!("/{command} {player} {}", item.namespace_id));
-                    } else if let Some(short) = item.namespace_id.strip_prefix("minecraft:")
-                        && short.starts_with(&prefix)
-                    {
-                        names.push(format!("/{command} {player} {short}"));
-                    }
-                }
-            }
-            names.sort();
-            names.dedup();
-            names
-        }
-        _ => vec![],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bta_world::{World, WorldType};
+
+    fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
+        let source = Source {
+            sim,
+            sounds: Some(&sounds()),
+            ..Source::default()
+        };
+        suggestions(line, source).lines
+    }
+
+    fn sounds() -> bta_assets::SoundIndex {
+        bta_assets::SoundIndex {
+            events: ["mob.pig", "random.bow", "random.click"]
+                .map(|key| (key.to_owned(), Default::default()))
+                .into(),
+            legacy_files: vec![],
+            roots: vec![],
+        }
+    }
+
+    fn complete(line: &str, sim: Option<&Sim>) -> Option<String> {
+        completions(line, sim).into_iter().next()
+    }
 
     #[test]
     fn gamerule_tab_completion_matches_java() {
@@ -1936,15 +1552,11 @@ mod tests {
         );
         assert!(completions("/gamerule randomTickSpeed ", None).is_empty());
         assert_eq!(
-            complete("/gamerule ", 0, None).as_deref(),
+            complete("/gamerule ", None).as_deref(),
             Some("/gamerule allowSleeping")
         );
         assert_eq!(
-            complete("/gamerule ", 1, None).as_deref(),
-            Some("/gamerule allowSprinting")
-        );
-        assert_eq!(
-            complete("/gamerule do", 0, None).as_deref(),
+            complete("/gamerule do", None).as_deref(),
             Some("/gamerule doDaylightCycle")
         );
         assert_eq!(
@@ -1992,13 +1604,13 @@ mod tests {
         );
         assert_eq!(completions("/place Ca", None), ["/place Cactus"]);
         assert_eq!(
-            completions("/fill 0 0 0 1 1 1 block/stone ", None),
+            completions("/fill 0 0 0 1 1 1 block/air ", None),
             [
-                "/fill 0 0 0 1 1 1 block/stone destroy",
-                "/fill 0 0 0 1 1 1 block/stone hollow",
-                "/fill 0 0 0 1 1 1 block/stone keep",
-                "/fill 0 0 0 1 1 1 block/stone outline",
-                "/fill 0 0 0 1 1 1 block/stone replace",
+                "/fill 0 0 0 1 1 1 block/air destroy",
+                "/fill 0 0 0 1 1 1 block/air hollow",
+                "/fill 0 0 0 1 1 1 block/air keep",
+                "/fill 0 0 0 1 1 1 block/air outline",
+                "/fill 0 0 0 1 1 1 block/air replace",
             ]
         );
         assert_eq!(
@@ -2088,6 +1700,71 @@ mod tests {
             completions("/achievement grant ", None),
             ["/achievement grant *"]
         );
+
+        // Answers of the pinned JAR's dispatcher for a player at these coordinates.
+        let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+        sim.player.position = glam::DVec3::new(10.5, 64., -19.3);
+        let sounds = sounds();
+        let source = Source {
+            sim: Some(&sim),
+            player: "Steve",
+            sounds: Some(&sounds),
+        };
+        let xyz: &[&str] = &["10", "10 64", "10 64 -20"];
+        let selectors: &[&str] = &["@a", "@e", "@p", "@r", "@s", "Steve"];
+        let modes: &[&str] = &["filtered", "masked", "replace"];
+        for (line, start, expected) in [
+            ("/setblock ", 10, xyz),
+            ("/setblock 1", 10, &["1 64", "1 64 -20"]),
+            ("/setblock ~ ~ ", 10, &["~ ~ -20"]),
+            ("/setblock 1f 2", 10, &["1f 2 -20"]),
+            ("/setblock 1.5", 0, &[]),
+            ("/chunk reset ", 13, &["0", "0 -2"]),
+            ("/clone 1 2 3 ", 13, xyz),
+            ("/clone from 0 1 2 3 4 5 6 to nether 7 8 9 ", 42, modes),
+            ("/structure save a 1 2 3 ", 24, xyz),
+            ("/testfor block block/air ", 25, xyz),
+            (
+                "/summon pig ",
+                12,
+                &["10.5", "10.5 64.0", "10.5 64.0 -19.3"],
+            ),
+            ("/summon nope ", 0, &[]),
+            ("/playsound RAN", 11, &["random.bow", "random.click"]),
+            ("/playsound nope ", 0, &[]),
+            ("/gamemode creative ", 19, selectors),
+            ("/gamemode foo ", 0, &[]),
+            ("/tellraw S", 9, &["Steve"]),
+            ("/teleport @s ste", 13, &["Steve"]),
+            ("/give @e ", 0, &[]),
+            ("/kill @x", 7, &["@a", "@e", "@p", "@r", "@s"]),
+            ("/kill @e", 8, &["["]),
+            ("/kill @e[d", 9, &["distance=", "dx=", "dy=", "dz="]),
+            ("/kill @s[limit=", 0, &[]),
+            ("/kill @e[type=!p", 14, &["!Player"]),
+            ("/kill @e[type=fal", 14, &["falling_block"]),
+            ("/kill @e[x=1", 12, &[",", "]"]),
+            ("/kill @a[t", 0, &[]),
+            ("/kill @e[nbt={a:[B;1b]},nb", 0, &[]),
+            ("/kill @e[distance=5..1", 0, &[]),
+            ("/kill @e[sort=n", 14, &["nearest"]),
+            ("/setblock 1 2 3 block/air", 25, &["[", "{"]),
+            ("/setblock 1 2 3 block/air[1", 27, &["]"]),
+            ("/place Tree", 11, &["["]),
+            ("/place Tree[1", 13, &[","]),
+            ("/weather overworld.rain 5", 25, &["d", "s", "t"]),
+            ("/time add 5.5", 13, &["d", "s", "t"]),
+            ("/kill \u{e9}@", 0, &[]),
+            ("/kill @\u{e9}", 7, &["@a", "@e", "@p", "@r", "@s"]),
+        ] {
+            let found = suggestions(line, source);
+            let labels: Vec<_> = found
+                .lines
+                .iter()
+                .map(|full| &full[found.start..])
+                .collect();
+            assert_eq!((found.start, &*labels), (start, expected), "{line}");
+        }
 
         use bta_assets::paths;
         if let Some(dir) = paths::current_cache_dir(&paths::version_root())
@@ -2304,10 +1981,10 @@ mod tests {
             );
             execute("/weather weather.overworld.rain 10s", "Steve", &mut sim);
             assert_eq!(sim.weather().current, Weather::Rain);
-            assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));
-            assert_eq!(complete("/time s", 0, None).as_deref(), Some("/time set"));
+            assert_eq!(complete("/we", None).as_deref(), Some("/weather"));
+            assert_eq!(complete("/time s", None).as_deref(), Some("/time set"));
             assert_eq!(
-                complete("/time set mi", 0, None).as_deref(),
+                complete("/time set mi", None).as_deref(),
                 Some("/time set midnight")
             );
         }
@@ -2371,11 +2048,11 @@ mod tests {
                 assert!(output.lines[0].starts_with("§e"), "{command}");
             }
             assert_eq!(
-                complete("/time set 1.", 0, Some(&sim)).as_deref(),
+                complete("/time set 1.", Some(&sim)).as_deref(),
                 Some("/time set 1.d")
             );
             assert_eq!(
-                complete("/time query ", 0, Some(&sim)).as_deref(),
+                complete("/time query ", Some(&sim)).as_deref(),
                 Some("/time query day")
             );
         }
@@ -2396,7 +2073,7 @@ mod tests {
             assert_eq!(sim.weather().power, 1.0);
             assert!(execute("/weather rain 1", "Steve", &mut sim).lines[0].starts_with("§e"));
             assert_eq!(sim.weather().current, Weather::BloodRain);
-            assert!(complete("/weather r", 0, Some(&sim)).is_none());
+            assert!(complete("/weather r", Some(&sim)).is_none());
         }
         {
             let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
