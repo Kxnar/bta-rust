@@ -122,6 +122,7 @@ fn hud_list(
 
 fn debug_info(
     stats: Option<&FrameStats>,
+    drawn: bta_render::DrawnCounts,
     frames: &[f64],
     sim: &Sim,
     fx: &ClientEffects,
@@ -133,8 +134,8 @@ fn debug_info(
         peak_rss_mib: app::peak_rss_mib(),
         particles: fx.particles.len(),
         resident_sections: stats.map_or(0, |s| s.resident_sections),
-        drawn_sections: stats.map_or(0, |s| s.drawn_sections),
-        drawn_quads: stats.map_or(0, |s| s.drawn_quads),
+        drawn_sections: drawn.sections,
+        drawn_quads: drawn.quads,
         mesh_jobs: stats.map_or(0, |s| s.active_mesh_jobs),
         chunks_loaded: sim.world.loaded_chunks().count(),
         chunks_in_flight: 0,
@@ -186,7 +187,6 @@ pub(crate) fn render_view(
         },
     );
     let extra = &mut sample.effects;
-    extra.tile_entities = crate::present::tile_entities::render(sim, 0.0, None);
     renderer.set_font(hud.map_or(bta_assets::FontChoice::Default, |h| h.config.font_choice()));
     if let Some(h) = hud {
         extra.items_3d = h.config.extra.get("3Ditems").copied().unwrap_or_default() > 0.5;
@@ -211,6 +211,14 @@ pub(crate) fn render_view(
         extra.third_person_player = extra.preview_player.clone();
         show_hand = false;
     }
+    let defaults = GameConfig::default();
+    let config = hud.map_or(&defaults, |h| h.config);
+    extra.tile_entities = crate::present::tile_entities::render(
+        sim,
+        0.0,
+        None,
+        app::tile_entity_visibility(config, view.eye),
+    );
     let input = app::sample_view(
         sim,
         view,
@@ -220,8 +228,6 @@ pub(crate) fn render_view(
         show_hand,
     );
     let mut frame = sample.world_frame(input, sim, render_distance, show_hand);
-    let defaults = GameConfig::default();
-    let config = hud.map_or(&defaults, |h| h.config);
     app::apply_visibility_settings(&mut frame, config, Some(sim));
     app::apply_post_settings(&mut frame, config, sim);
     let ui = match hud {
@@ -394,8 +400,9 @@ pub(crate) fn run_headless(
     let mut times = Vec::with_capacity(frames as usize);
     let mut submit = Vec::with_capacity(frames as usize);
     let mut last: Option<FrameStats> = None;
+    let mut drawn = bta_render::DrawnCounts::default();
     for i in 0..frames {
-        let debug = debug_info(last.as_ref(), &times, &sim, &fx);
+        let debug = debug_info(last.as_ref(), drawn, &times, &sim, &fx);
         let hud = draw_hud.then_some(Hud {
             info: &info,
             debug: &debug,
@@ -422,6 +429,7 @@ pub(crate) fn run_headless(
             submit.push(stats.cpu_submit_ms);
         }
         last = Some(stats);
+        drawn = renderer.drawn_counts();
     }
     let last = last.expect("at least one frame");
     let (screenshot, screenshot_bytes) = match &opts.screenshot {
@@ -448,8 +456,8 @@ pub(crate) fn run_headless(
         warmup_frames: warmup,
         frame_ms: FrameSummary::from_ms(&times),
         cpu_submit_ms_mean: submit.iter().sum::<f64>() / submit.len().max(1) as f64,
-        drawn_quads: last.drawn_quads,
-        drawn_sections: last.drawn_sections,
+        drawn_quads: drawn.quads,
+        drawn_sections: drawn.sections,
         resident_sections: last.resident_sections,
         rss_mib: app::rss_mib(),
         peak_rss_mib: app::peak_rss_mib(),
@@ -544,11 +552,12 @@ pub(crate) fn run_rendered_scenario(
         renderer.flush_all_meshes(&mut sim.world, sim.player.eye())?;
         let ready_ms = ms_since(t);
         let mut stats = None;
+        let mut drawn = bta_render::DrawnCounts::default();
         let mut fx = ClientEffects::new(sim);
         fx.settle_vignette_steady(sim);
         let config = capture_config(opts);
         for _ in 0..3 {
-            let debug = debug_info(stats.as_ref(), &frame_times, sim, &fx);
+            let debug = debug_info(stats.as_ref(), drawn, &frame_times, sim, &fx);
             let hud = opts.hud.then_some(Hud {
                 info: &info,
                 debug: &debug,
@@ -571,6 +580,7 @@ pub(crate) fn run_rendered_scenario(
                 (opts.brightness, opts.gamma),
             )?);
             frame_times.push(stats.as_ref().unwrap().frame_time_ms);
+            drawn = renderer.drawn_counts();
         }
         let stats = stats.unwrap();
         let path = checkpoint_path(dir, req.name, req.path);
@@ -580,7 +590,7 @@ pub(crate) fn run_rendered_scenario(
             req.name,
             path.display(),
             stats.frame_time_ms,
-            stats.drawn_quads
+            drawn.quads
         );
         req.frame_ms = Some(stats.frame_time_ms);
         req.output = Some(path.display().to_string());

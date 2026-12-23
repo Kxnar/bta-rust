@@ -660,6 +660,22 @@ impl SampledEffects {
     }
 }
 
+fn entity_render_scale(config: &crate::config::GameConfig) -> f32 {
+    0.1 + config.option_value("entity_render_distance", 0.9 / 2.9) * 2.9
+}
+
+/// The distance test of TileEntityRenderDispatcher for a camera at `eye`.
+pub(crate) fn tile_entity_visibility(
+    config: &crate::config::GameConfig,
+    eye: DVec3,
+) -> impl Fn(BlockPos) -> bool + use<> {
+    let limit = 4096. * f64::from(entity_render_scale(config));
+    move |p| {
+        let center = DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)) + 0.5;
+        center.distance_squared(eye) <= limit
+    }
+}
+
 /// RenderGlobal, ParticleEngine and TileEntityRenderDispatcher use three distinct distance tests.
 pub(crate) fn apply_visibility_settings(
     frame: &mut bta_render::Frame<'_>,
@@ -667,7 +683,7 @@ pub(crate) fn apply_visibility_settings(
     sim: Option<&Sim>,
 ) {
     let eye = frame.camera.camera_pos;
-    let entity_scale = 0.1 + config.option_value("entity_render_distance", 0.9 / 2.9) * 2.9;
+    let entity_scale = entity_render_scale(config);
     let mounted = sim.and_then(bta_world::Sim::mounted_entity);
     let before = frame.world.entities.len();
     frame.world.entities.retain(|e| {
@@ -694,14 +710,8 @@ pub(crate) fn apply_visibility_settings(
             bta_render::ParticleKind::Footstep | bta_render::ParticleKind::Rubyglass { .. }
         ) || p.pos.distance_squared(eye) <= f64::from(particle_distance).powi(2)
     });
-    frame.effects.tile_entities.retain(|te| {
-        let pos = glam::DVec3::new(
-            f64::from(te.pos.x) + 0.5,
-            f64::from(te.pos.y) + 0.5,
-            f64::from(te.pos.z) + 0.5,
-        );
-        pos.distance_squared(eye) <= 4096. * f64::from(entity_scale)
-    });
+    let visible = tile_entity_visibility(config, eye);
+    frame.effects.tile_entities.retain(|te| visible(te.pos));
     frame.effects.contextual_fov = config.option_switch("fov_modification", true);
     frame.effects.fancy_sign_outlines = config.option_switch("text_outline_quality", true);
     frame.effects.outline_visibility = config.option_value("block_outline_width", 0.25);

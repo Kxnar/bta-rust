@@ -1,6 +1,6 @@
 //! Signal queries use the direction from the receiving block to its neighbor.
 pub(crate) mod conduit;
-use crate::{BlockPos, Direction, World, block_props, ids::*};
+use crate::{BlockPos, Direction, World, block_props, ids::*, world::BlockCursor};
 use bta_core::rng::JavaRandom;
 use glam::DVec3;
 use std::collections::BTreeSet;
@@ -390,14 +390,22 @@ pub(crate) fn powered(w: &World, p: BlockPos) -> bool {
         .into_iter()
         .any(|d| signal(w, p.offset(d), d, true))
 }
-fn add_neighbors(candidates: &mut BTreeSet<BlockPos>, w: &World, p: BlockPos) {
-    for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
-        for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-            if matches!(w.block(n), REDSTONE_WIRE | CONDUIT) {
-                candidates.insert(n);
-            }
-        }
-    }
+/// `p`, its neighbors and their neighbors: every cell a change at `p` can notify.
+pub(crate) fn notified_cells(p: BlockPos) -> impl Iterator<Item = BlockPos> {
+    (-2i32..=2).flat_map(move |x| {
+        let side = 2 - x.abs();
+        (-side..=side).flat_map(move |y| {
+            let side = side - y.abs();
+            (-side..=side).map(move |z| BlockPos {
+                x: p.x + x,
+                y: p.y + y,
+                z: p.z + z,
+            })
+        })
+    })
+}
+fn add_neighbors(candidates: &mut BTreeSet<BlockPos>, w: &mut BlockCursor<'_>, p: BlockPos) {
+    candidates.extend(notified_cells(p).filter(|&n| matches!(w.block(n), REDSTONE_WIRE | CONDUIT)));
 }
 fn wire_strength(w: &World, p: BlockPos) -> u8 {
     if Direction::ALL
@@ -432,8 +440,9 @@ fn wire_strength(w: &World, p: BlockPos) -> u8 {
 /// require several passes as both ends of a previously powered loop discharge.
 pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
     let mut queue = BTreeSet::new();
+    let mut cursor = w.cursor();
     for &p in changed.iter() {
-        add_neighbors(&mut queue, w, p);
+        add_neighbors(&mut queue, &mut cursor, p);
     }
     while let Some(p) = queue.pop_first() {
         let id = w.block(p);
@@ -444,7 +453,7 @@ pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
         };
         if w.set_block(p, id, metadata) {
             changed.insert(p);
-            add_neighbors(&mut queue, w, p);
+            add_neighbors(&mut queue, &mut w.cursor(), p);
         } else if id == CONDUIT && metadata & 0x8f == 0x80 && conduit_open(metadata) != 0 {
             // A cap's input can change strength without changing its powered
             // bit. Neighboring matchers still need a notification.

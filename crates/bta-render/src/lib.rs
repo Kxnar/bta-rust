@@ -26,7 +26,9 @@ pub use effects::{
 pub(crate) use mesh::CustomVertex;
 pub use mesher::MeshOptions;
 pub(crate) use renderer::FrameCtx;
-pub use renderer::{BtaRenderer, Frame, FrameCamera, FrameStats, FrameWorld, RendererConfig};
+pub use renderer::{
+    BtaRenderer, DrawnCounts, Frame, FrameCamera, FrameStats, FrameWorld, RendererConfig,
+};
 pub use ui::{SlotRect, UiDrawList, UiSprite, UiTexture};
 
 macro_rules! shader {

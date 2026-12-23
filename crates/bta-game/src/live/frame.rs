@@ -271,7 +271,12 @@ impl LiveApp {
                 },
             );
             let e = &mut sample.effects;
-            e.tile_entities = tile_entities::render(&s.sim, alpha as f32, open_chest);
+            e.tile_entities = tile_entities::render(
+                &s.sim,
+                alpha as f32,
+                open_chest,
+                app::tile_entity_visibility(&self.launcher.config, view.eye),
+            );
             let cfg = &self.launcher.config;
             e.items_3d = cfg.option_switch("3Ditems", false);
             e.entity_shadows = cfg.option_switch("entity_shadows", true);
@@ -311,14 +316,19 @@ impl LiveApp {
             }
             let f = self.frames.summary();
             let st = self.last_stats.as_ref();
+            let drawn = if show_f3 {
+                renderer.drawn_counts()
+            } else {
+                Default::default()
+            };
             DebugInfo {
                 fps: f.mean_fps,
                 rss_mib: if show_f3 { self.cached_mem.1 } else { 0.0 },
                 peak_rss_mib: if show_f3 { self.cached_mem.2 } else { 0.0 },
                 particles: self.session.as_ref().map_or(0, |s| s.fx.particles.len()),
                 resident_sections: st.map_or(0, |s| s.resident_sections),
-                drawn_sections: st.map_or(0, |s| s.drawn_sections),
-                drawn_quads: st.map_or(0, |s| s.drawn_quads),
+                drawn_sections: drawn.sections,
+                drawn_quads: drawn.quads,
                 mesh_jobs: st.map_or(0, |s| s.active_mesh_jobs),
                 chunks_loaded: self
                     .session

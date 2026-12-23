@@ -38,6 +38,18 @@ fn falling(sim: &Sim) -> Option<(f64, f64)> {
 #[test]
 fn scheduled_updates_sand_and_torches() {
     {
+        // Each cell a change can notify is visited once: the neighbors of the neighbors.
+        let around = |p: BlockPos| std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d)));
+        let center = p(-1, 64, 15);
+        let expected: std::collections::BTreeSet<_> = around(center).flat_map(around).collect();
+        let cells: Vec<_> = crate::redstone::notified_cells(center).collect();
+        assert_eq!(cells.len(), expected.len());
+        assert_eq!(
+            cells.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+    }
+    {
         let mut sim = loaded(3);
         let sand = p(8, 20, 8);
         sim.world.set_block(sand, SAND, 3);

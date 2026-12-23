@@ -1,7 +1,7 @@
 use super::*;
 use crate::redstone::{
-    GLOWING_REDSTONE_ORE, ORE_VARIANT_OFFSET, REDSTONE_ORE, ore_dust_positions, powered, propagate,
-    repeater_input, signal, support,
+    GLOWING_REDSTONE_ORE, ORE_VARIANT_OFFSET, REDSTONE_ORE, notified_cells, ore_dust_positions,
+    powered, propagate, repeater_input, signal, support,
 };
 
 impl Sim {
@@ -121,17 +121,16 @@ impl Sim {
     pub(super) fn circuit_reactions(&mut self, changed: &mut BTreeSet<BlockPos>, base: u64) {
         propagate(&mut self.world, changed);
         let mut devices = BTreeSet::new();
+        let mut cursor = self.world.cursor();
         for &p in changed.iter() {
-            for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
-                for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-                    let id = self.world.block(n);
-                    // onPlacedByWorld only checks lit lamps. Idle lamps wait
-                    // for a neighbor notification before switching on.
-                    if matches!(id,90|91|460|461|510|511|530|541|550|560|561|570..=574|590..=599|520|521|524|580|851|853)
-                        || (n != p && matches!(id, 850 | 852))
-                    {
-                        devices.insert(n);
-                    }
+            for n in notified_cells(p) {
+                let id = cursor.block(n);
+                // onPlacedByWorld only checks lit lamps. Idle lamps wait
+                // for a neighbor notification before switching on.
+                if matches!(id,90|91|460|461|510|511|530|541|550|560|561|570..=574|590..=599|520|521|524|580|851|853)
+                    || (n != p && matches!(id, 850 | 852))
+                {
+                    devices.insert(n);
                 }
             }
         }

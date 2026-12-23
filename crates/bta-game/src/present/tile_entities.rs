@@ -121,11 +121,13 @@ thread_local! {
     static FLAG_SWAY: std::cell::RefCell<FlagSway> = Default::default();
 }
 
-/// Every renderable tile entity; the chest at `open_chest` lifts its lid.
+/// Every renderable tile entity at a `visible` position; the chest at `open_chest` lifts
+/// its lid. Decoding is the expensive part, so distant ones are skipped before it.
 pub(crate) fn render(
     sim: &Sim,
     partial: f32,
     open_chest: Option<BlockPos>,
+    visible: impl Fn(BlockPos) -> bool,
 ) -> Vec<TileEntityRender> {
     let mut wind = None;
     let world = (
@@ -139,6 +141,10 @@ pub(crate) fn render(
         .tile_entity_tags()
         .filter_map(|(pos, tag)| {
             let id = sim.world.block(pos);
+            // Distant flags still advance their sway.
+            if id != FLAG && !visible(pos) {
+                return None;
+            }
             if id == 523 {
                 let block = u16::try_from(tag.get_int("blockId")?).ok()?;
                 if block == 523 || block == 0 || block >= 16384 {
@@ -342,7 +348,7 @@ mod tests {
                         sim.step(Default::default()).unwrap();
                         let pos = if extending { head } else { p };
                         for partial in [0., 0.5] {
-                            let tiles = render(&sim, partial, None);
+                            let tiles = render(&sim, partial, None, |_| true);
                             let tile = tiles.iter().find(|te| te.pos == pos).unwrap();
                             let TileEntityKind::MovingBlock {
                                 offset,
@@ -366,7 +372,7 @@ mod tests {
                     }
                     sim.step(Default::default()).unwrap();
                     assert!(
-                        render(&sim, 0., None)
+                        render(&sim, 0., None, |_| true)
                             .iter()
                             .all(|te| !matches!(te.kind, TileEntityKind::MovingBlock { .. }))
                     );
@@ -416,7 +422,7 @@ mod tests {
                     }
                 ));
             }
-            let rendered = render(&sim, 0.0, None);
+            let rendered = render(&sim, 0.0, None, |_| true);
             assert_eq!(rendered.len(), statues.len());
             for te in rendered {
                 let i = te.pos.x as usize;
@@ -476,17 +482,24 @@ mod tests {
             assert_eq!(lines[1].chars().count(), 15);
             let q = BlockPos { x: 5, y: 10, z: 5 };
             assert!(s.world.set_block(q, MOB_SPAWNER, 0));
-            let r = render(&s, 0.0, None);
+            let r = render(&s, 0.0, None, |_| true);
             assert!(r.iter().any(|t| t.pos == p
             && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, picture: 4, .. } if lines[0] == "hello")));
             assert!(r.iter().any(|t| t.pos == q
                 && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
+            // Distant tile entities are skipped, except flags, which keep swaying.
+            let flag = BlockPos { x: 9, ..q };
+            assert!(s.world.set_block(flag, FLAG, 0));
+            let near = render(&s, 0., None, |at| at == q);
+            let positions: Vec<_> = near.iter().map(|t| t.pos).collect();
+            assert!(positions.contains(&q) && positions.contains(&flag) && positions.len() == 2);
+            assert!(s.world.set_block(flag, 0, 0));
             assert_eq!(s.world.spawner_rotation(q, 0.5), 0.);
             let jar = BlockPos { x: 7, ..q };
             for color in 0..4 {
                 for (meta, height) in [(0, 0.125), (1, 0.5)] {
                     assert!(s.world.set_block(jar, 920 + color, meta));
-                    let tiles = render(&s, 0., None);
+                    let tiles = render(&s, 0., None, |_| true);
                     let tile = tiles.iter().find(|t| t.pos == jar).unwrap();
                     assert!(matches!(tile.kind, TileEntityKind::JarButterfly {
                         color: c, y, yaw: 0., flap: 27.5,
@@ -503,7 +516,7 @@ mod tests {
             assert_eq!(s.world.spawner_rotation(q, 0.5), angle);
             for id in [641, 874, 870, 871, 872, 873] {
                 assert!(s.world.set_block(jar, id, 0));
-                assert!(!render(&s, 0., None).iter().any(|t| t.pos == jar));
+                assert!(!render(&s, 0., None, |_| true).iter().any(|t| t.pos == jar));
             }
             // BLOCK-51: no preview entity for a blank spawner.
             for id in ["none", ""] {
@@ -514,7 +527,7 @@ mod tests {
                         delay: 20,
                     },
                 );
-                assert!(!render(&s, 0., None).iter().any(|t| t.pos == q));
+                assert!(!render(&s, 0., None, |_| true).iter().any(|t| t.pos == q));
             }
             assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
         }

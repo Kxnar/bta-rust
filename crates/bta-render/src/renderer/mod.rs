@@ -481,10 +481,50 @@ pub struct FrameStats {
     pub frame_time_ms: f64,
     pub cpu_submit_ms: f64,
     pub resident_sections: usize,
-    pub drawn_sections: usize,
-    pub drawn_quads: u32,
     pub active_mesh_jobs: usize,
     pub using_gpu_culling: bool,
+}
+/// Sections and quads that passed the CPU visibility test of a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawnCounts {
+    pub sections: usize,
+    pub quads: u32,
+}
+/// The section visibility test of one frame.
+#[derive(Clone, Copy)]
+struct SectionView {
+    planes: [glam::Vec4; 6],
+    eye: Vec3,
+    distance: f32,
+    /// Photo mode draws every section and face.
+    all: bool,
+}
+impl SectionView {
+    fn contains(&self, r: &cull::SectionGpuRecord) -> bool {
+        r.origin_blocks[3] >= 0.5
+            && (self.all
+                || cull::visible_aabb(
+                    &self.planes,
+                    Vec3::from_slice(&r.origin_blocks),
+                    Vec3::from_slice(&r.aabb_min),
+                    Vec3::from_slice(&r.aabb_max),
+                    self.eye,
+                    self.distance,
+                ))
+    }
+    /// The visible face directions and their quads.
+    fn faces(&self, r: &cull::SectionGpuRecord) -> (u8, u32) {
+        let origin = Vec3::from_slice(&r.origin_blocks);
+        let (mut mask, mut quads) = (0, 0);
+        for dir in 0..7 {
+            let len = r.bucket_counts[dir] + r.cutout_counts[dir];
+            if len > 0 && (self.all || cull::bucket_visible(dir, origin, self.eye)) {
+                mask |= 1 << dir;
+                quads += len;
+            }
+        }
+        (mask, quads)
+    }
 }
 #[derive(Clone, Copy)]
 struct Visible {
@@ -526,8 +566,8 @@ pub struct BtaRenderer {
     visibility_camera: Option<Mat4>,
     visibility_gpu_cull: bool,
     visibility_mdi_count: bool,
-    drawn_sections: usize,
-    drawn_quads: u32,
+    /// `None` until a frame shows the world.
+    drawn_view: Option<SectionView>,
     season: SeasonState,
     dynamic: DynamicTextures,
     instruments: Vec<crate::dynamic_tex::InstrumentTexture>,
@@ -662,8 +702,7 @@ impl BtaRenderer {
             visibility_camera: None,
             visibility_gpu_cull: false,
             visibility_mdi_count: false,
-            drawn_sections: 0,
-            drawn_quads: 0,
+            drawn_view: None,
             season: SeasonState::new(6000),
             dynamic,
             instruments,
@@ -776,6 +815,22 @@ impl BtaRenderer {
             self.photo_bind = None;
             self.final_color_target = None;
         }
+    }
+    /// What the last frame drew. GPU culling does not need these totals, so they are only
+    /// counted when asked for.
+    pub fn drawn_counts(&self) -> DrawnCounts {
+        let mut counts = DrawnCounts::default();
+        let Some(view) = self.drawn_view else {
+            return counts;
+        };
+        for (r, ranges) in self.scene.records.iter().zip(&self.scene.ranges) {
+            if view.contains(r) {
+                let quads = view.faces(r).1 + ranges.extra_quads();
+                counts.quads += quads;
+                counts.sections += usize::from(quads > 0);
+            }
+        }
+        counts
     }
     /// Set before sync for same-tick seasonal meshing. render_frame also updates the season.
     pub fn set_season(&mut self, season: SeasonState) {
@@ -1200,98 +1255,44 @@ impl BtaRenderer {
             || camera_moved
             || self.visibility_gpu_cull != use_gpu_cull
             || self.visibility_mdi_count != g.supports_mdi_count;
-        if vis_dirty {
-            let planes = if self.config.frustum_culling {
+        let section_view = SectionView {
+            planes: if self.config.frustum_culling {
                 cull::frustum_planes(vp)
             } else {
                 [glam::Vec4::ZERO; 6]
-            };
-            let mut quads = 0;
-            let mut sections_drawn = 0;
+            },
+            eye,
+            distance: dist,
+            all: ortho.is_some(),
+        };
+        self.drawn_view = (!covered).then_some(section_view);
+        if vis_dirty {
             self.visible.clear();
             self.visible_extra.clear();
-            if use_gpu_cull {
-                let need_extra_sort = !self.config.transparency_depth_check;
-                for (i, (r, ranges)) in self
-                    .scene
-                    .records
-                    .iter()
-                    .zip(&self.scene.ranges)
-                    .enumerate()
-                {
-                    if r.origin_blocks[3] < 0.5 {
+            // The culling shader selects sections itself. Only sorted water needs a list.
+            let sort_water = !self.config.transparency_depth_check;
+            if !use_gpu_cull || sort_water {
+                let sections = self.scene.records.iter().zip(&self.scene.ranges);
+                for (i, (r, ranges)) in sections.enumerate() {
+                    if use_gpu_cull && ranges.water.is_empty() && ranges.custom_water.is_empty() {
                         continue;
                     }
-                    let o = Vec3::from_slice(&r.origin_blocks);
-                    let bmin = Vec3::from_slice(&r.aabb_min);
-                    let bmax = Vec3::from_slice(&r.aabb_max);
-                    if ortho.is_none() && !cull::visible_aabb(&planes, o, bmin, bmax, eye, dist) {
+                    if !section_view.contains(r) {
                         continue;
                     }
-                    let mut count = 0;
-                    for dir in 0..7 {
-                        let len = r.bucket_counts[dir] + r.cutout_counts[dir];
-                        if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
-                            count += len;
-                        }
+                    let mut v = Visible {
+                        slot: i as u32,
+                        distance: (Vec3::from_slice(&r.origin_blocks) + 8.).distance_squared(eye),
+                        faces: 0,
+                    };
+                    if use_gpu_cull {
+                        self.visible_extra.push(v);
+                        continue;
                     }
                     let extra_quads = ranges.extra_quads();
-                    count += extra_quads;
-                    if count > 0 {
-                        quads += count;
-                        sections_drawn += 1;
-                    }
-                    if need_extra_sort
-                        && (!ranges.water.is_empty() || !ranges.custom_water.is_empty())
-                    {
-                        self.visible_extra.push(Visible {
-                            slot: i as u32,
-                            distance: (o + 8.).distance_squared(eye),
-                            faces: 0,
-                        });
-                    }
-                }
-                if need_extra_sort {
-                    self.visible_extra.sort_unstable_by(|a, b| {
-                        b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
-                    });
-                }
-            } else {
-                for (i, (r, ranges)) in self
-                    .scene
-                    .records
-                    .iter()
-                    .zip(&self.scene.ranges)
-                    .enumerate()
-                {
-                    if r.origin_blocks[3] < 0.5 {
-                        continue;
-                    }
-                    let o = Vec3::from_slice(&r.origin_blocks);
-                    let bmin = Vec3::from_slice(&r.aabb_min);
-                    let bmax = Vec3::from_slice(&r.aabb_max);
-                    if ortho.is_none() && !cull::visible_aabb(&planes, o, bmin, bmax, eye, dist) {
-                        continue;
-                    }
-                    let mut mask = 0;
-                    let mut count = 0;
-                    for dir in 0..7 {
-                        let len = r.bucket_counts[dir] + r.cutout_counts[dir];
-                        if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
-                            mask |= 1 << dir;
-                            count += len;
-                        }
-                    }
-                    let extra_quads = ranges.extra_quads();
-                    count += extra_quads;
-                    if count > 0 {
-                        quads += count;
-                        sections_drawn += 1;
-                        let v = Visible {
-                            slot: i as u32,
-                            distance: (o + 8.).distance_squared(eye),
-                            faces: mask,
-                        };
+                    let (faces, quads) = section_view.faces(r);
+                    v.faces = faces;
+                    if quads + extra_quads > 0 {
                         self.visible.push(v);
                         if extra_quads > 0 {
                             self.visible_extra.push(v);
@@ -1308,8 +1309,6 @@ impl BtaRenderer {
             self.visibility_camera = Some(vp);
             self.visibility_gpu_cull = use_gpu_cull;
             self.visibility_mdi_count = g.supports_mdi_count;
-            self.drawn_sections = sections_drawn;
-            self.drawn_quads = quads;
         }
         let can_hiz = use_gpu_cull
             && g.supports_mdi_count
@@ -1469,8 +1468,6 @@ impl BtaRenderer {
             frame_time_ms: start.elapsed().as_secs_f64() * 1e3,
             cpu_submit_ms: submit,
             resident_sections: self.scene.resident_count(),
-            drawn_sections: if covered { 0 } else { self.drawn_sections },
-            drawn_quads: if covered { 0 } else { self.drawn_quads },
             active_mesh_jobs: self.scene.active(),
             using_gpu_culling: culler.is_some(),
         })

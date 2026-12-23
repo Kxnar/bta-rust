@@ -1000,10 +1000,12 @@ fn vulkan_world_quality_filters_and_tint() -> Result<()> {
             cfg.gpu_culling = gpu;
             cfg.frustum_culling = true;
             renderer.update_config(cfg.clone());
-            let culled = renderer.render_frame(&frame, &ui)?.drawn_sections;
+            renderer.render_frame(&frame, &ui)?;
+            let culled = renderer.drawn_counts().sections;
             cfg.frustum_culling = false;
             renderer.update_config(cfg.clone());
-            let unculled = renderer.render_frame(&frame, &ui)?.drawn_sections;
+            renderer.render_frame(&frame, &ui)?;
+            let unculled = renderer.drawn_counts().sections;
             assert!(unculled > culled, "GPU culling {gpu}: {culled}/{unculled}");
         }
     }
@@ -1446,7 +1448,8 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         let stats = renderer.render_frame(&frame, &ui)?;
         assert_eq!(stats.active_mesh_jobs, 0);
         assert_eq!(stats.using_gpu_culling, renderer.gpu.supports_mdi);
-        assert!(stats.drawn_quads > 100);
+        let drawn = renderer.drawn_counts();
+        assert!(drawn.quads > 100);
         let rgba = check_pixels(&renderer, &sky, "bta_test_overworld.png", true)?;
         // Both fallback paths must agree on section origins and visibility.
         let counted = renderer.gpu.supports_mdi_count;
@@ -1454,8 +1457,8 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         for (use_mdi, use_count) in [(mdi, false), (false, false)] {
             renderer.gpu.supports_mdi = use_mdi;
             renderer.gpu.supports_mdi_count = use_count;
-            let other = renderer.render_frame(&frame, &ui)?;
-            assert_eq!(stats.drawn_quads, other.drawn_quads);
+            renderer.render_frame(&frame, &ui)?;
+            assert_eq!(renderer.drawn_counts(), drawn);
             let fallback = renderer.capture_offscreen_rgba()?.2;
             let different = fallback
                 .as_chunks::<4>()
@@ -1478,8 +1481,8 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
             (times[14] + times[15]) * 0.5,
             times[28],
             times[29],
-            stats.drawn_quads,
-            stats.drawn_sections,
+            drawn.quads,
+            drawn.sections,
             stats.resident_sections,
             stats.using_gpu_culling
         );
@@ -1583,11 +1586,11 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         renderer.render_frame(&frame, &ui)?;
         let sky = renderer.capture_offscreen_rgba()?.2;
         renderer.flush_all_meshes(&mut prism, frame.camera.camera_pos)?;
-        let stats = renderer.render_frame(&frame, &ui)?;
+        renderer.render_frame(&frame, &ui)?;
         println!(
             "Prism {}: {} drawn quads at {:?}",
             src.display(),
-            stats.drawn_quads,
+            renderer.drawn_counts().quads,
             frame.camera.camera_pos
         );
         check_pixels(&renderer, &sky, "bta_test_prism.png", false)?;
@@ -1621,7 +1624,7 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         renderer.evict_sections(&unloaded);
         let stats = renderer.render_frame(&frame, &ui)?;
         assert_eq!(stats.resident_sections, 0);
-        assert_eq!(stats.drawn_quads, 0);
+        assert_eq!(renderer.drawn_counts().quads, 0);
     }
     {
         use bta_render::{MeshOptions, mesher::mesh_section};
