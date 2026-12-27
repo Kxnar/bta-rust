@@ -630,8 +630,8 @@ impl BlockTable {
                             | FLUID_ACID_FLOWING
                             | FLUID_ACID_STILL
                     )
-                    && !material.map_or_else(
-                        || {
+                    && !match material {
+                        None => {
                             matches!(
                                 b.id,
                                 60 | 111
@@ -660,13 +660,11 @@ impl BlockTable {
                                     | 1060..=1061
                                     | 1120..=1129
                             )
-                        },
-                        |props| {
-                            props.tags.iter().any(|tag| {
-                                matches!(tag.as_str(), "BROKEN_BY_FLUIDS" | "PLACE_OVERWRITES")
-                            })
-                        },
-                    ),
+                        }
+                        Some(props) => props.tags.iter().any(|tag| {
+                            matches!(tag.as_str(), "BROKEN_BY_FLUIDS" | "PLACE_OVERWRITES")
+                        }),
+                    },
                 replace: b.is_replaceable,
                 absorption: b.light_block,
                 emission: b.light_emission.min(15),
