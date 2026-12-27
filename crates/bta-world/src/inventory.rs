@@ -130,7 +130,7 @@ pub(crate) fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     reg.items
         .iter()
         .find(|i| i.id == id)
-        .map_or_else(|| Some(id), |i| i.block_id)
+        .map_or(Some(id), |i| i.block_id)
 }
 /// Resolve a recipe stack by item name, then by the block's item form.
 pub fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
