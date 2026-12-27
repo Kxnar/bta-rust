@@ -4,6 +4,14 @@ Better than Adventure! 8.0.1 rewritten in Rust.
 
 <img src="previews/forest.png" alt="Birch forest" width="32%"> <img src="previews/outback.png" alt="Outback" width="32%"> <img src="previews/winter.png" alt="Winter" width="32%">
 
+## Why did flying stutter on Windows?
+
+Chunk sections were just over 16 KB, right where the default Windows heap got slow at freeing them. [Switching to the segment heap](https://github.com/Kxnar/bta-rust/pull/44) accounted for most of the improvement.
+
+Flying with a render distance of 24 chunks, **p99 frame time fell from 30.3 ms to 11.5 ms**. Those are medians of five runs per build, alternating two Rust release builds on an i9-10900K and RTX 2080 Super. Java wasn’t part of this comparison. Standing still at 12 chunks, peak memory went up by 24 MiB (335 to 359 MiB).
+
+[Architecture](ARCHITECTURE.md) · [How I check parity with Java](docs/parity.md)
+
 ## Windows
 
 **[Download BTA-Rust-Launcher.exe for Windows (64-bit)](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher.exe)**
