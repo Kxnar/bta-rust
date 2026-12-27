@@ -716,297 +716,6 @@ fn rubyglass_growth_collision(meta: u8) -> Option<[f64; 6]> {
     Some(bounds)
 }
 
-#[cfg(test)]
-mod collision_tests {
-    use super::*;
-    use crate::{ChunkPos, WorldType};
-
-    fn fixture() -> (World, BlockPos) {
-        let mut world = World::new(0, WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        (world, BlockPos { x: 8, y: 10, z: 8 })
-    }
-
-    // PICK-03: the ceiling lever uses a double lower bound in Java.
-    #[test]
-    fn block_selection_ray_and_outline_bounds() {
-        {
-            let (mut world, p) = fixture();
-            // BlockLogic.collisionRayTrace uses the state selector, including non-solid blocks.
-            for (id, meta, near) in [
-                (470, 4, 0.875),
-                (1120, 12, 0.9375),
-                (570, 4, 0.8125),
-                (574, 5, 0.),
-                (60, 4, f64::from(0.7f32)),
-                (460, 4, f64::from(0.7f32)),
-                (461, 4, f64::from(0.7f32)),
-                (480, 4, 0.625),
-                (490, 7, 0.96875),
-                (80, 0, 0.375),
-            ] {
-                world.set_block(p, id, meta);
-                let origin = DVec3::new(8.5, 10.5, 6.5);
-                let hit = raycast_block(&world, origin, DVec3::Z, 3.).unwrap();
-                assert_eq!(hit.distance, 1.5 + near, "id={id} meta={meta}");
-                assert_eq!(
-                    raycast_selection(&world, origin, DVec3::Z, 3.)
-                        .unwrap()
-                        .distance,
-                    hit.distance
-                );
-                if id != 570 && id != 574 {
-                    assert!(
-                        raycast_selection(&world, origin - 0.49 * DVec3::X, DVec3::Z, 3.).is_none()
-                    );
-                }
-            }
-            for (id, meta, top) in [(570, 0, 0.1875), (574, 8, 1.), (140, 0, 0.5)] {
-                world.set_block(p, id, meta);
-                let hit =
-                    raycast_selection(&world, DVec3::new(8.5, 12., 8.5), -DVec3::Y, 3.).unwrap();
-                assert_eq!(hit.distance, 2. - top);
-                assert!(
-                    raycast_selection(&world, DVec3::new(8.5, 10.75, 6.5), DVec3::Z, 3.).is_none()
-                );
-            }
-            world.set_block(p, 480, 7);
-            assert_eq!(
-                selection_bounds_at(&world, p, 480, 7).min_y,
-                f64::from(p.y) + 0.4
-            );
-            world.set_block(p, 111, 0);
-            let origin = DVec3::new(8.5, 10.5, 6.5);
-            let hit = raycast_selection(&world, origin, DVec3::Z, 3.).unwrap();
-            assert_eq!(hit.distance, 1.8125);
-            // PICK-03: a wall torch hugs its wall, a fence extends only toward its neighbor.
-            for id in [460, 461] {
-                world.set_block(p, id, 1);
-                assert_eq!(
-                    selection_bounds_at(&world, p, id, 1).max_x,
-                    8. + f64::from(0.3f32)
-                );
-            }
-            world.set_block(p, 80, 0);
-            world.set_block(p.offset(Direction::East), 80, 0);
-            assert_eq!(
-                selection_bounds_at(&world, p, 80, 0),
-                local_bounds(p, [0.375, 0., 0.375, 1., 1., 0.625])
-            );
-            // PICK-10: the stair outline includes the internal step.
-            world.set_block(p, 160, 0);
-            assert!(
-                selection_outline(&world, p)
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .any(|point| point[0] == 0.5 && point[1] == 0.5)
-            );
-        }
-        {
-            let (mut world, p) = fixture();
-            world.set_block(p, crate::ids::STONE, 0);
-            let inside = DVec3::new(8.5, 10.5, 8.5);
-            assert!(raycast_selection(&world, inside, DVec3::Z, 0.49).is_none());
-            let hit = raycast_selection(&world, inside, DVec3::Z, 0.5).unwrap();
-            assert_eq!(
-                (hit.pos, hit.face, hit.distance),
-                (p, Direction::South, 0.5)
-            );
-
-            let corner = DVec3::new(7.5, 11.5, 7.5);
-            let direction = DVec3::new(8.9, 10.1, 8.9) - corner;
-            let hit = raycast_selection(&world, corner, direction, direction.length()).unwrap();
-            assert_eq!((hit.pos, hit.face), (p, Direction::West));
-            assert!((hit.distance - 0.75f64.sqrt()).abs() < 1e-12);
-        }
-        {
-            let (mut world, p) = fixture();
-            let origin = DVec3::new(8.5, 11.5, 8.5);
-            for (id, data, height) in [
-                (540, 2, f64::from(0.725f32)),
-                (541, 10, f64::from(0.725f32)),
-                (542, 8, 0.125),
-                (490, 0, 0.0625),
-                (493, 241, 0.03125),
-                (720, 2, 0.375),
-                (721, 7, 0.875),
-                (723, 12, 0.625),
-                (810, 0, 1.),
-            ] {
-                world.set_block(p, id, data);
-                let hit = raycast_selection(&world, origin, -DVec3::Y, 2.).unwrap();
-                assert_eq!(
-                    (hit.pos, hit.face, hit.distance),
-                    (p, Direction::Up, 1.5 - height)
-                );
-            }
-            assert_eq!(collision_boxes(&world, p)[0].max_y, 10.875);
-        }
-        {
-            fn min_x(w: &World, p: BlockPos) -> f32 {
-                selection_outline(w, p)
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .map(|point| point[0])
-                    .fold(f32::INFINITY, f32::min)
-            }
-
-            let (mut world, p) = fixture();
-            world.set_block(p, crate::ids::FIRE, 0);
-            world.set_block(p.offset(Direction::East), crate::ids::PLANKS_OAK, 0);
-            world.set_block(p.offset(Direction::Down), crate::ids::SLAB_COBBLE_STONE, 0);
-            assert_eq!(min_x(&world, p), 0.9375);
-            world.set_block(p.offset(Direction::Down), crate::ids::SLAB_COBBLE_STONE, 1);
-            assert_eq!(min_x(&world, p), 0.);
-        }
-    }
-
-    // COLL-04/06: selectable portals have no physical shape, while the
-    // decoration material on repeaters and timers still supports a step.
-    #[test]
-    fn block_collision_shapes_and_spikes() {
-        {
-            let (mut world, p) = fixture();
-            for id in [830, 831] {
-                world.set_block(p, id, 0);
-                assert!(collision_boxes(&world, p).is_empty(), "{id}");
-            }
-            for id in [510, 511, 512] {
-                world.set_block(p, id, 8);
-                assert_eq!(
-                    collision_boxes(&world, p),
-                    [local_bounds(p, [0., 0., 0., 1., 0.125, 1.])],
-                    "{id}"
-                );
-            }
-        }
-        {
-            let (mut world, p) = fixture();
-            for (id, meta, end) in [
-                (520, 13, 0.75),
-                (521, 197, 0.75),
-                (524, 197, 0.625),
-                (524, 141, 1.),
-            ] {
-                world.set_block(p, id, meta);
-                assert_eq!(
-                    collision_boxes(&world, p),
-                    [local_bounds(p, [0., 0., 0., end, 1., 1.])]
-                );
-            }
-            for (id, meta, face, rod) in [
-                (
-                    522,
-                    2,
-                    [0., 0., 0., 1., 1., 0.25],
-                    [0.375, 0.375, 0.25, 0.625, 0.625, 1.25],
-                ),
-                (
-                    525,
-                    1,
-                    [0., 0.625, 0., 1., 1., 1.],
-                    [0.25, -0.375, 0.25, 0.75, 0.625, 0.75],
-                ),
-            ] {
-                world.set_block(p, id, meta);
-                assert_eq!(
-                    collision_boxes(&world, p),
-                    [local_bounds(p, face), local_bounds(p, rod)]
-                );
-                assert_eq!(
-                    selection_bounds_at(&world, p, id, meta),
-                    local_bounds(p, face)
-                );
-            }
-        }
-        {
-            let (mut world, p) = fixture();
-            world.set_block(p, 160, 0);
-            let body = local_bounds(p, [-0.5, 0., 0.375, -0.25, 1., 0.625]);
-            let velocity = DVec3::new(0.625, -0.0625, 0.);
-            let m = move_body(&world, body, velocity, true, 0.5);
-            assert_eq!(m.delta, DVec3::new(0.625, 0.5, 0.));
-            assert!(m.grounded);
-
-            world.set_block(p, 160, 8);
-            let body = local_bounds(p, [-0.5, 0., 0.375, -0.25, 0.375, 0.625]);
-            let velocity = DVec3::new(0.625, 0., 0.);
-            assert_eq!(move_body(&world, body, velocity, false, 0.).delta, velocity);
-        }
-        {
-            let (mut world, p) = fixture();
-            let body = local_bounds(p, [0.4375, 1.125, -0.25, 0.5625, 2., 0.]);
-            let velocity = DVec3::Z;
-            for id in [80, 90] {
-                world.set_block(p, id, 0);
-                assert_eq!(move_body(&world, body, velocity, false, 0.).delta.z, 0.375);
-            }
-            for (id, data) in [(90, 4), (892, 0)] {
-                world.set_block(p, id, data);
-                assert_eq!(move_body(&world, body, velocity, false, 0.).delta, velocity);
-            }
-        }
-    }
-
-    #[test]
-    fn spikes_collision_and_placement_orientation() {
-        {
-            let (mut world, p) = fixture();
-            world.set_block(p, 550, 0);
-            let body = local_bounds(p, [0.375, 0.5, 0.375, 0.625, 0.75, 0.625]);
-            let velocity = -DVec3::Y;
-            assert_eq!(
-                move_body(&world, body, velocity, false, 0.).delta.y,
-                -0.3125
-            );
-            assert_eq!(
-                move_dropped_item(&world, body, velocity, false, crate::ItemStack::new(1, 1)).delta,
-                velocity
-            );
-        }
-        {
-            let (world, p) = fixture();
-            let mut sim = crate::Sim::with_registry(world, Default::default()).unwrap();
-            sim.world.set_block(p, crate::ids::STONE, 0);
-            let above = p.offset(Direction::Up);
-            for (lock, direction, powered) in [
-                (None, Direction::Down, false),
-                (None, Direction::Down, true),
-                (Some([0., -90.]), Direction::Up, false),
-                (Some([0., -90.]), Direction::Up, true),
-                (Some([-90., 0.]), Direction::East, false),
-                (Some([-90., 0.]), Direction::East, true),
-            ] {
-                sim.world.set_block(above, 0, 0);
-                sim.world.set_block(
-                    above.offset(Direction::East),
-                    if powered { 434 } else { 0 },
-                    0,
-                );
-                sim.player.position = DVec3::new(8.5, 13., 8.5);
-                sim.player.velocity = DVec3::ZERO;
-                sim.player.pitch = 90.;
-                sim.placement_rotation = lock;
-                let mut stack = crate::ItemStack::new(550, 1);
-                stack.meta = 255;
-                sim.inventory.slots[0] = Some(stack);
-                sim.step(crate::InputFrame {
-                    use_pressed: true,
-                    ..Default::default()
-                })
-                .unwrap();
-                assert_eq!(sim.world.block(above), 550);
-                assert_eq!(
-                    sim.world.meta(above),
-                    ((direction as u8) << 1) | u8::from(powered)
-                );
-            }
-        }
-    }
-}
-
 /// `Entity.move`'s step-sound probe: the first block (x, then z, then y order) in
 /// the 3x3x2 cells under the feet whose collision box meets the 0.02-block cube
 /// at `(x, min_y, z)`, unless a block tagged `OVERRIDE_STEPSOUND` (snow and ash
@@ -1454,5 +1163,296 @@ pub(crate) fn advance_steps(
         walked_on
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod collision_tests {
+    use super::*;
+    use crate::{ChunkPos, WorldType};
+
+    fn fixture() -> (World, BlockPos) {
+        let mut world = World::new(0, WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        (world, BlockPos { x: 8, y: 10, z: 8 })
+    }
+
+    // PICK-03: the ceiling lever uses a double lower bound in Java.
+    #[test]
+    fn block_selection_ray_and_outline_bounds() {
+        {
+            let (mut world, p) = fixture();
+            // BlockLogic.collisionRayTrace uses the state selector, including non-solid blocks.
+            for (id, meta, near) in [
+                (470, 4, 0.875),
+                (1120, 12, 0.9375),
+                (570, 4, 0.8125),
+                (574, 5, 0.),
+                (60, 4, f64::from(0.7f32)),
+                (460, 4, f64::from(0.7f32)),
+                (461, 4, f64::from(0.7f32)),
+                (480, 4, 0.625),
+                (490, 7, 0.96875),
+                (80, 0, 0.375),
+            ] {
+                world.set_block(p, id, meta);
+                let origin = DVec3::new(8.5, 10.5, 6.5);
+                let hit = raycast_block(&world, origin, DVec3::Z, 3.).unwrap();
+                assert_eq!(hit.distance, 1.5 + near, "id={id} meta={meta}");
+                assert_eq!(
+                    raycast_selection(&world, origin, DVec3::Z, 3.)
+                        .unwrap()
+                        .distance,
+                    hit.distance
+                );
+                if id != 570 && id != 574 {
+                    assert!(
+                        raycast_selection(&world, origin - 0.49 * DVec3::X, DVec3::Z, 3.).is_none()
+                    );
+                }
+            }
+            for (id, meta, top) in [(570, 0, 0.1875), (574, 8, 1.), (140, 0, 0.5)] {
+                world.set_block(p, id, meta);
+                let hit =
+                    raycast_selection(&world, DVec3::new(8.5, 12., 8.5), -DVec3::Y, 3.).unwrap();
+                assert_eq!(hit.distance, 2. - top);
+                assert!(
+                    raycast_selection(&world, DVec3::new(8.5, 10.75, 6.5), DVec3::Z, 3.).is_none()
+                );
+            }
+            world.set_block(p, 480, 7);
+            assert_eq!(
+                selection_bounds_at(&world, p, 480, 7).min_y,
+                f64::from(p.y) + 0.4
+            );
+            world.set_block(p, 111, 0);
+            let origin = DVec3::new(8.5, 10.5, 6.5);
+            let hit = raycast_selection(&world, origin, DVec3::Z, 3.).unwrap();
+            assert_eq!(hit.distance, 1.8125);
+            // PICK-03: a wall torch hugs its wall, a fence extends only toward its neighbor.
+            for id in [460, 461] {
+                world.set_block(p, id, 1);
+                assert_eq!(
+                    selection_bounds_at(&world, p, id, 1).max_x,
+                    8. + f64::from(0.3f32)
+                );
+            }
+            world.set_block(p, 80, 0);
+            world.set_block(p.offset(Direction::East), 80, 0);
+            assert_eq!(
+                selection_bounds_at(&world, p, 80, 0),
+                local_bounds(p, [0.375, 0., 0.375, 1., 1., 0.625])
+            );
+            // PICK-10: the stair outline includes the internal step.
+            world.set_block(p, 160, 0);
+            assert!(
+                selection_outline(&world, p)
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|point| point[0] == 0.5 && point[1] == 0.5)
+            );
+        }
+        {
+            let (mut world, p) = fixture();
+            world.set_block(p, crate::ids::STONE, 0);
+            let inside = DVec3::new(8.5, 10.5, 8.5);
+            assert!(raycast_selection(&world, inside, DVec3::Z, 0.49).is_none());
+            let hit = raycast_selection(&world, inside, DVec3::Z, 0.5).unwrap();
+            assert_eq!(
+                (hit.pos, hit.face, hit.distance),
+                (p, Direction::South, 0.5)
+            );
+
+            let corner = DVec3::new(7.5, 11.5, 7.5);
+            let direction = DVec3::new(8.9, 10.1, 8.9) - corner;
+            let hit = raycast_selection(&world, corner, direction, direction.length()).unwrap();
+            assert_eq!((hit.pos, hit.face), (p, Direction::West));
+            assert!((hit.distance - 0.75f64.sqrt()).abs() < 1e-12);
+        }
+        {
+            let (mut world, p) = fixture();
+            let origin = DVec3::new(8.5, 11.5, 8.5);
+            for (id, data, height) in [
+                (540, 2, f64::from(0.725f32)),
+                (541, 10, f64::from(0.725f32)),
+                (542, 8, 0.125),
+                (490, 0, 0.0625),
+                (493, 241, 0.03125),
+                (720, 2, 0.375),
+                (721, 7, 0.875),
+                (723, 12, 0.625),
+                (810, 0, 1.),
+            ] {
+                world.set_block(p, id, data);
+                let hit = raycast_selection(&world, origin, -DVec3::Y, 2.).unwrap();
+                assert_eq!(
+                    (hit.pos, hit.face, hit.distance),
+                    (p, Direction::Up, 1.5 - height)
+                );
+            }
+            assert_eq!(collision_boxes(&world, p)[0].max_y, 10.875);
+        }
+        {
+            fn min_x(w: &World, p: BlockPos) -> f32 {
+                selection_outline(w, p)
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .map(|point| point[0])
+                    .fold(f32::INFINITY, f32::min)
+            }
+
+            let (mut world, p) = fixture();
+            world.set_block(p, crate::ids::FIRE, 0);
+            world.set_block(p.offset(Direction::East), crate::ids::PLANKS_OAK, 0);
+            world.set_block(p.offset(Direction::Down), crate::ids::SLAB_COBBLE_STONE, 0);
+            assert_eq!(min_x(&world, p), 0.9375);
+            world.set_block(p.offset(Direction::Down), crate::ids::SLAB_COBBLE_STONE, 1);
+            assert_eq!(min_x(&world, p), 0.);
+        }
+    }
+
+    // COLL-04/06: selectable portals have no physical shape, while the
+    // decoration material on repeaters and timers still supports a step.
+    #[test]
+    fn block_collision_shapes_and_spikes() {
+        {
+            let (mut world, p) = fixture();
+            for id in [830, 831] {
+                world.set_block(p, id, 0);
+                assert!(collision_boxes(&world, p).is_empty(), "{id}");
+            }
+            for id in [510, 511, 512] {
+                world.set_block(p, id, 8);
+                assert_eq!(
+                    collision_boxes(&world, p),
+                    [local_bounds(p, [0., 0., 0., 1., 0.125, 1.])],
+                    "{id}"
+                );
+            }
+        }
+        {
+            let (mut world, p) = fixture();
+            for (id, meta, end) in [
+                (520, 13, 0.75),
+                (521, 197, 0.75),
+                (524, 197, 0.625),
+                (524, 141, 1.),
+            ] {
+                world.set_block(p, id, meta);
+                assert_eq!(
+                    collision_boxes(&world, p),
+                    [local_bounds(p, [0., 0., 0., end, 1., 1.])]
+                );
+            }
+            for (id, meta, face, rod) in [
+                (
+                    522,
+                    2,
+                    [0., 0., 0., 1., 1., 0.25],
+                    [0.375, 0.375, 0.25, 0.625, 0.625, 1.25],
+                ),
+                (
+                    525,
+                    1,
+                    [0., 0.625, 0., 1., 1., 1.],
+                    [0.25, -0.375, 0.25, 0.75, 0.625, 0.75],
+                ),
+            ] {
+                world.set_block(p, id, meta);
+                assert_eq!(
+                    collision_boxes(&world, p),
+                    [local_bounds(p, face), local_bounds(p, rod)]
+                );
+                assert_eq!(
+                    selection_bounds_at(&world, p, id, meta),
+                    local_bounds(p, face)
+                );
+            }
+        }
+        {
+            let (mut world, p) = fixture();
+            world.set_block(p, 160, 0);
+            let body = local_bounds(p, [-0.5, 0., 0.375, -0.25, 1., 0.625]);
+            let velocity = DVec3::new(0.625, -0.0625, 0.);
+            let m = move_body(&world, body, velocity, true, 0.5);
+            assert_eq!(m.delta, DVec3::new(0.625, 0.5, 0.));
+            assert!(m.grounded);
+
+            world.set_block(p, 160, 8);
+            let body = local_bounds(p, [-0.5, 0., 0.375, -0.25, 0.375, 0.625]);
+            let velocity = DVec3::new(0.625, 0., 0.);
+            assert_eq!(move_body(&world, body, velocity, false, 0.).delta, velocity);
+        }
+        {
+            let (mut world, p) = fixture();
+            let body = local_bounds(p, [0.4375, 1.125, -0.25, 0.5625, 2., 0.]);
+            let velocity = DVec3::Z;
+            for id in [80, 90] {
+                world.set_block(p, id, 0);
+                assert_eq!(move_body(&world, body, velocity, false, 0.).delta.z, 0.375);
+            }
+            for (id, data) in [(90, 4), (892, 0)] {
+                world.set_block(p, id, data);
+                assert_eq!(move_body(&world, body, velocity, false, 0.).delta, velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn spikes_collision_and_placement_orientation() {
+        {
+            let (mut world, p) = fixture();
+            world.set_block(p, 550, 0);
+            let body = local_bounds(p, [0.375, 0.5, 0.375, 0.625, 0.75, 0.625]);
+            let velocity = -DVec3::Y;
+            assert_eq!(
+                move_body(&world, body, velocity, false, 0.).delta.y,
+                -0.3125
+            );
+            assert_eq!(
+                move_dropped_item(&world, body, velocity, false, crate::ItemStack::new(1, 1)).delta,
+                velocity
+            );
+        }
+        {
+            let (world, p) = fixture();
+            let mut sim = crate::Sim::with_registry(world, Default::default()).unwrap();
+            sim.world.set_block(p, crate::ids::STONE, 0);
+            let above = p.offset(Direction::Up);
+            for (lock, direction, powered) in [
+                (None, Direction::Down, false),
+                (None, Direction::Down, true),
+                (Some([0., -90.]), Direction::Up, false),
+                (Some([0., -90.]), Direction::Up, true),
+                (Some([-90., 0.]), Direction::East, false),
+                (Some([-90., 0.]), Direction::East, true),
+            ] {
+                sim.world.set_block(above, 0, 0);
+                sim.world.set_block(
+                    above.offset(Direction::East),
+                    if powered { 434 } else { 0 },
+                    0,
+                );
+                sim.player.position = DVec3::new(8.5, 13., 8.5);
+                sim.player.velocity = DVec3::ZERO;
+                sim.player.pitch = 90.;
+                sim.placement_rotation = lock;
+                let mut stack = crate::ItemStack::new(550, 1);
+                stack.meta = 255;
+                sim.inventory.slots[0] = Some(stack);
+                sim.step(crate::InputFrame {
+                    use_pressed: true,
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(sim.world.block(above), 550);
+                assert_eq!(
+                    sim.world.meta(above),
+                    ((direction as u8) << 1) | u8::from(powered)
+                );
+            }
+        }
     }
 }

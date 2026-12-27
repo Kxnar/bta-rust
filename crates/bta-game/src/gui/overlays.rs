@@ -281,7 +281,7 @@ impl GuiState {
                 }
                 sort.apply(list);
                 let hovered_row = (inside && my >= first_row)
-                    .then(|| ((my - first_row) / 20.) as usize)
+                    .then_some(((my - first_row) / 20.) as usize)
                     .filter(|&i| i < list.len());
                 for (k, name) in icons.iter().enumerate() {
                     let end = cols[k];
